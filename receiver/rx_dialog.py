@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from ipaddress import IPv4Address
+
 from PyQt6 import QtCore, QtWidgets
 
 from .rx_config import RxConfig
@@ -94,3 +96,63 @@ class ReceiverConfigDialog(QtWidgets.QDialog):
 def QtGui_validator(regex):
     from PyQt6 import QtGui
     return QtGui.QRegularExpressionValidator(regex)
+
+
+class FpgaUdpDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("FPGA UDP 频谱")
+        form = QtWidgets.QFormLayout(self)
+        self.board_ip = QtWidgets.QLineEdit("192.168.5.20")
+        self.listen_ip = QtWidgets.QLineEdit("0.0.0.0")
+        self.board_port = self._port(1234)
+        self.listen_port = self._port(8080)
+        self.board_tx_port = self._port(0, minimum=0)
+        self.board_tx_port.setSpecialValueText("同板卡接收端口")
+        self.streams = QtWidgets.QComboBox()
+        self.streams.addItem("细频谱", 2)
+        self.streams.addItem("粗频谱", 1)
+        self.streams.addItem("粗细频谱，优先显示细频谱", 3)
+        for label, field in (
+            ("板卡 IP", self.board_ip),
+            ("板卡接收端口", self.board_port),
+            ("板卡发送源端口", self.board_tx_port),
+            ("本机监听 IP", self.listen_ip),
+            ("本机监听端口", self.listen_port),
+            ("订阅频谱", self.streams),
+        ):
+            form.addRow(label, field)
+        hint = QtWidgets.QLabel("右侧中心频率用于换算显示频轴。监听端口由本程序独占。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok |
+            QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("连接并订阅")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    @staticmethod
+    def _port(value, minimum=1):
+        editor = QtWidgets.QSpinBox()
+        editor.setRange(minimum, 65535)
+        editor.setValue(value)
+        return editor
+
+    def accept(self):
+        try:
+            IPv4Address(self.board_ip.text().strip())
+            IPv4Address(self.listen_ip.text().strip())
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "配置无效", "请填写有效的 IPv4 地址")
+            return
+        super().accept()
+
+    def values(self):
+        return (
+            (self.board_ip.text().strip(), self.board_port.value()),
+            (self.listen_ip.text().strip(), self.listen_port.value()),
+            self.streams.currentData(),
+            self.board_tx_port.value() or None,
+        )

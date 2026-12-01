@@ -1,5 +1,6 @@
 """Read-only view of persisted packet classifications and individual votes."""
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 import json
 
 import numpy as np
@@ -8,12 +9,43 @@ from PyQt6 import QtCore, QtWidgets
 
 from iq_file_source import spectrum_power
 from recognition_store import RecognitionStore
+from .ffm_spectrum import FFMSpectrumPlot
+
+
+HISTORY_SELECT = """SELECT p.id, p.session_id, p.created_utc, p.signal_id,
+    p.center_hz, p.bandwidth_hz, p.sample_rate_hz, p.sample_count, p.class_name,
+    p.confidence, p.vote_fraction, p.image_count, p.tied, p.window_ms, p.nfft,
+    p.votes_json, s.source, s.settings_json, s.model_path, s.model_sha256
+    FROM packets p JOIN sessions s ON s.id=p.session_id"""
+
+
+def query_history(store, *, start=None, end=None, low_hz=None, high_hz=None, limit=200, offset=0):
+    """List metadata only; never read the compressed IQ blob in a search."""
+    clauses, values = [], []
+    for expression, value in (
+        ("p.created_utc >= ?", start), ("p.created_utc <= ?", end),
+        ("p.center_hz + p.bandwidth_hz / 2.0 >= ?", low_hz),
+        ("p.center_hz - p.bandwidth_hz / 2.0 <= ?", high_hz),
+    ):
+        if value is not None:
+            clauses.append(expression)
+            values.append(value)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return store.query(HISTORY_SELECT + where + " ORDER BY p.id DESC LIMIT ? OFFSET ?",
+                       (*values, limit, offset))
+
+
+def record_datetime(value):
+    date = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    return date.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 class RecordedSpectrumDialog(QtWidgets.QDialog):
     """Replay the stored post-DDC IQ spectrum for one recognition record."""
-    def __init__(self, record, store, parent=None):
+    def __init__(self, record, store, parent=None, *, embedded=False):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(QtCore.Qt.WindowType.Widget)
         self.record = record
         self.store = store
         self.raw_iq = None
@@ -23,17 +55,22 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.setWindowTitle('记录频谱回放')
         self.resize(1200, 620)
         layout = QtWidgets.QVBoxLayout(self)
-        self.status = QtWidgets.QLabel()
+        header = QtWidgets.QHBoxLayout()
+        self.status = QtWidgets.QLabel("选中历史记录后读取 IQ 频谱")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        self.plot = pg.PlotWidget()
-        self.plot.setBackground('#0e1116')
-        self.plot.setMenuEnabled(False)
-        self.plot.hideButtons()
+        header.addWidget(self.status, 1)
+        self.auto_adjust_button = QtWidgets.QPushButton("自动调整")
+        self.auto_adjust_button.setToolTip("恢复整段 IQ 频率范围，按当前帧调整功率刻度")
+        self.auto_adjust_button.clicked.connect(self.auto_adjust)
+        header.addWidget(self.auto_adjust_button)
+        layout.addLayout(header)
+        self.plot = FFMSpectrumPlot()
         self.plot.setLabel('bottom', '频率', units='Hz')
-        self.plot.setLabel('left', '功率', units='dBFS/bin')
-        self.plot.showGrid(x=True, y=True, alpha=.25)
-        self.curve = self.plot.plot(pen=pg.mkPen('#31d855', width=1))
+        self.plot.set_level_unit('功率', 'dBFS/bin')
+        self.plot.setToolTip("滚轮横向缩放，左键拖动平移；使用自动调整恢复全频段和功率刻度。")
+        self.curve = self.plot.curve
+        self.curve.setDownsampling(ds=1, auto=False)
+        self.curve.setClipToView(False)
         self.band = pg.LinearRegionItem(movable=False,
             pen=pg.mkPen('#46b4e6', width=1), brush=pg.mkBrush(70, 180, 230, 18))
         self.plot.addItem(self.band)
@@ -43,19 +80,28 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.play_button = QtWidgets.QPushButton('播放')
         self.play_button.setCheckable(True)
         self.next_button = QtWidgets.QPushButton('下一帧')
+        stop = QtWidgets.QPushButton('停止')
+        stop.clicked.connect(self._stop_playback)
+        self.speed = QtWidgets.QComboBox()
+        for label, interval in (('0.5×', 200), ('1×', 100), ('2×', 50), ('4×', 25)):
+            self.speed.addItem(label, interval)
+        self.speed.setCurrentIndex(1)
         self.frame_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.frame_label = QtWidgets.QLabel('未加载')
         navigation.addWidget(self.previous_button)
         navigation.addWidget(self.play_button)
+        navigation.addWidget(stop)
         navigation.addWidget(self.next_button)
+        navigation.addWidget(self.speed)
         navigation.addWidget(self.frame_slider, 1)
         navigation.addWidget(self.frame_label)
         layout.addLayout(navigation)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
-        refresh = buttons.addButton('重新读取频谱', QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
-        refresh.clicked.connect(self.load_spectrum)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        if not embedded:
+            buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+            refresh = buttons.addButton('重新读取频谱', QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+            refresh.clicked.connect(self.load_spectrum)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
         self.frame_slider.valueChanged.connect(self._show_frame)
         self.previous_button.clicked.connect(lambda: self._step_frame(-1))
         self.next_button.clicked.connect(lambda: self._step_frame(1))
@@ -63,10 +109,39 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(lambda: self._step_frame(1))
+        self.speed.currentIndexChanged.connect(lambda _: self.timer.setInterval(self.speed.currentData()))
+        if record is not None:
+            self.load_spectrum()
+        else:
+            self.clear_record()
+
+    def _stop_playback(self):
+        self.play_button.setChecked(False)
+        self.timer.stop()
+        self.frame_slider.setValue(0)
+
+    def clear_record(self):
+        self._stop_playback()
+        self.record = None
+        self.raw_iq = None
+        self.frame_count = 0
+        self.plot.clear_trace()
+        self.plot.set_frequency_range(0.0, 1.0)
+        self.band.hide()
+        self.frame_label.setText("未加载")
+        self.status.setText("选中历史记录后读取 IQ 频谱")
+        for control in (self.previous_button, self.next_button, self.play_button,
+                        self.frame_slider, self.auto_adjust_button):
+            control.setEnabled(False)
+
+    def replay_record(self, record, store):
+        self.clear_record()
+        self.record, self.store = record, store
         self.load_spectrum()
 
     def load_spectrum(self):
         try:
+            self._stop_playback()
             self.raw_iq, self.sample_rate = self.store.load_iq(self.record['id'])
             self.frame_samples = max(1, round(self.sample_rate*.01))
             self.frame_count = int(np.ceil(len(self.raw_iq) / self.frame_samples))
@@ -78,11 +153,20 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
             self.band.setRegion((self.record['center_hz']-half, self.record['center_hz']+half))
             self.band.show()
             self._show_frame(0, reset_range=True)
+            for control in (self.previous_button, self.next_button, self.play_button,
+                            self.frame_slider, self.auto_adjust_button):
+                control.setEnabled(True)
         except Exception as exc:
+            self.clear_record() if self.record is None else self._stop_playback()
             self.status.setText(f'无法回放该记录的频谱：{exc}')
-            self.curve.setData([], [])
+            self.plot.clear_trace()
             self.band.hide()
             self.raw_iq = None
+            self.frame_count = 0
+            self.frame_label.setText("未加载")
+            for control in (self.previous_button, self.next_button, self.play_button,
+                            self.frame_slider, self.auto_adjust_button):
+                control.setEnabled(False)
 
     def _show_frame(self, index, reset_range=False):
         if self.raw_iq is None or not self.frame_count:
@@ -93,7 +177,7 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         power = spectrum_power(raw)
         axis = self.record['center_hz'] + np.fft.fftshift(
             np.fft.fftfreq(len(power), 1/self.sample_rate))
-        self.curve.setData(axis, 10*np.log10(np.maximum(power, 1e-20)))
+        self.plot.update_spectrum(axis, 10*np.log10(np.maximum(power, 1e-20)))
         end = min(start+len(raw), len(self.raw_iq))
         self.frame_label.setText(f'第 {index+1}/{self.frame_count} 帧')
         self.status.setText(
@@ -101,16 +185,24 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
             f'{end/self.sample_rate*1000:.3f} ms / 共 {len(self.raw_iq)/self.sample_rate*1000:.3f} ms | '
             f'{self.sample_rate/1e6:.6f} MSps。蓝色区域为检测带宽。')
         if reset_range:
-            # A replay is one continuous DDC packet.  Lock both axes from the
-            # first frame so a changing peak/noise floor cannot make the plot
-            # appear to jump while the user steps through it.
-            values = 10*np.log10(np.maximum(power, 1e-20))
-            floor = float(np.percentile(values, 5))
-            peak = float(np.percentile(values, 99.5))
-            margin = max(3.0, (peak-floor)*.08)
-            self.plot.setXRange(float(axis[0]), float(axis[-1]), padding=0)
-            self.plot.setYRange(floor-margin, peak+margin, padding=0)
-            self.plot.enableAutoRange(x=False, y=False)
+            center = self.record['center_hz']
+            half = self.sample_rate / 2
+            self.plot.set_frequency_range(center - half, center + half,
+                                          resolution_hz=self.sample_rate / len(power))
+            self.auto_adjust()
+
+    def auto_adjust(self):
+        if self.raw_iq is None:
+            return
+        self.plot.reset_view()
+        values = self.plot.values
+        values = values[np.isfinite(values)]
+        if values.size:
+            floor, peak = float(np.percentile(values, 5)), float(np.max(values))
+            margin = max(3., (peak-floor)*.08)
+            spacing = max(1., np.ceil((peak-floor+2*margin)/9))
+            reference = np.ceil((peak+margin) / spacing) * spacing
+            self.plot.set_reference_scale(reference, spacing)
 
     def _step_frame(self, step):
         if not self.frame_count:
@@ -136,7 +228,7 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
         self.setWindowTitle('识别记录')
         self.resize(1400, 750)
         layout = QtWidgets.QVBoxLayout(self)
-        self.status = QtWidgets.QLabel(str(path))
+        self.status = QtWidgets.QLabel("正在读取记录…")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.table = QtWidgets.QTableWidget(0, 10)
@@ -165,22 +257,21 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
 
     def query(self, sql, parameters=()):
         if self.store is None:
-            self.store = RecognitionStore(self.path)
+            self.store = RecognitionStore(self.path, read_only=True)
         return self.store.query(sql, parameters)
 
     def refresh(self):
         try:
-            records = self.query('''SELECT p.*, s.source, s.settings_json FROM packets p
-                JOIN sessions s ON s.id=p.session_id ORDER BY p.id DESC LIMIT 200''')
+            if self.store is None:
+                self.store = RecognitionStore(self.path, read_only=True)
+            records = query_history(self.store)
             self.table.clearSelection()
             self.details.clear()
             self.records = records
             self.table.setRowCount(len(records))
             for index, record in enumerate(records):
                 values = [str(record['id']),
-                    (record['created_utc'].astimezone().strftime('%m-%d %H:%M:%S')
-                     if isinstance(record['created_utc'], datetime) else
-                     datetime.fromisoformat(record['created_utc']).astimezone().strftime('%m-%d %H:%M:%S')),
+                    record_datetime(record['created_utc']),
                     f"S{record['signal_id']:04d}" if record['signal_id'] is not None else '—',
                     f"{record['center_hz']/1e6:.3f}", f"{record['bandwidth_hz']/1e6:.3f}",
                     f"{record['sample_rate_hz']/1e6:.6f}", record['class_name'],
@@ -204,6 +295,7 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
             votes = (json.loads(record['votes_json']) if isinstance(record['votes_json'], str)
                      else record['votes_json'])
             text = [f"会话：{record['session_id']}  | 来源：{record['source']}",
+                f"模型：{record['model_path']}  | SHA-256：{record['model_sha256']}",
                 f"投票：{votes}  | {record['window_ms']:g} ms/图  | FFT：{record['nfft']}",
                 '模型置信度为最终类别在所有图上的平均得分；多数票占比为该类别的票数/图像数。']
             rate = record['sample_rate_hz']
@@ -228,3 +320,164 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
         if self.store is not None:
             self.store.close()
         super().closeEvent(event)
+
+
+class RecognitionHistoryPage(QtWidgets.QWidget):
+    """Standalone database search with a spectrum player beside the results."""
+
+    PAGE_SIZE = 150
+    return_to_monitor = QtCore.pyqtSignal()
+
+    def __init__(self, path=None, parent=None):
+        super().__init__(parent)
+        from .inputs import FrequencyInput
+
+        self.path = path
+        self.store = None
+        self.records = []
+        self.page = 0
+        self.filters = {}
+        root = QtWidgets.QVBoxLayout(self)
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        root.addWidget(split)
+        search = QtWidgets.QGroupBox("识别历史查询")
+        left = QtWidgets.QVBoxLayout(search)
+        go_back = QtWidgets.QPushButton("返回监视任务")
+        go_back.clicked.connect(self.return_to_monitor.emit)
+        left.addWidget(go_back)
+        form = QtWidgets.QFormLayout()
+        now = QtCore.QDateTime.currentDateTime()
+        self.start = QtWidgets.QDateTimeEdit(now.addDays(-30))
+        self.end = QtWidgets.QDateTimeEdit(now.addDays(1))
+        for label, widget in (("开始时间", self.start), ("结束时间", self.end)):
+            widget.setCalendarPopup(True)
+            widget.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+            form.addRow(label, widget)
+        self.low = FrequencyInput(None, minimum_hz=0, allow_empty=True)
+        self.high = FrequencyInput(None, minimum_hz=0, allow_empty=True)
+        for label, widget in (("起始频率", self.low), ("终止频率", self.high)):
+            widget.setPlaceholderText("留空不限")
+            form.addRow(label, widget)
+        left.addLayout(form)
+        query_button = QtWidgets.QPushButton("查询历史")
+        query_button.setObjectName("primary")
+        query_button.clicked.connect(self.refresh)
+        left.addWidget(query_button)
+        self.status = QtWidgets.QLabel("选择查询条件后读取 PostgreSQL 记录")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        left.addWidget(self.status)
+        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["编号", "时间", "中心 MHz", "带宽 MHz", "类别", "置信度", "方式"])
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.itemSelectionChanged.connect(self._select_record)
+        self.table.itemDoubleClicked.connect(lambda _: self.load_selected())
+        left.addWidget(self.table, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.previous_page = QtWidgets.QPushButton("上一页")
+        self.next_page = QtWidgets.QPushButton("下一页")
+        self.load_button = QtWidgets.QPushButton("读取选中记录")
+        self.previous_page.clicked.connect(lambda: self._load_page(self.page - 1))
+        self.next_page.clicked.connect(lambda: self._load_page(self.page + 1))
+        self.load_button.clicked.connect(self.load_selected)
+        for button in (self.previous_page, self.next_page, self.load_button):
+            button.setEnabled(False)
+            row.addWidget(button)
+        left.addLayout(row)
+        self.model = QtWidgets.QLabel("选择记录查看模型来源")
+        self.model.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.model.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.model.setWordWrap(True)
+        left.addWidget(self.model)
+        split.addWidget(search)
+        self.replay = RecordedSpectrumDialog(None, None, embedded=True)
+        split.addWidget(self.replay)
+        split.setCollapsible(0, False)
+        split.setCollapsible(1, False)
+        split.setSizes([510, 850])
+        split.setStretchFactor(1, 1)
+
+    def refresh(self):
+        try:
+            start, end = (datetime.fromtimestamp(widget.dateTime().toSecsSinceEpoch(), tz=timezone.utc)
+                          for widget in (self.start, self.end))
+            low, high = self.low.value_hz(), self.high.value_hz()
+            if start > end or (low is not None and high is not None and low > high):
+                raise ValueError("起始时间或频率不能大于终止值")
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        self.filters = dict(start=start.isoformat(), end=end.isoformat(), low_hz=low, high_hz=high)
+        self._load_page(0)
+
+    def _load_page(self, page):
+        if page < 0:
+            return
+        try:
+            if self.store is None:
+                self.store = RecognitionStore(self.path, read_only=True)
+            records = query_history(self.store, **self.filters, limit=self.PAGE_SIZE + 1,
+                                    offset=page * self.PAGE_SIZE)
+        except Exception as error:
+            self.status.setText(f"读取记录失败：{error}")
+            self.shutdown()
+            return
+        self.page = page
+        self.table.clearSelection()
+        self.records = records[:self.PAGE_SIZE]
+        self.table.setRowCount(len(self.records))
+        self.replay.clear_record()
+        for row, record in enumerate(self.records):
+            settings = record["settings_json"]
+            if isinstance(settings, str):
+                settings = json.loads(settings)
+            mode = {"manual": "指定", "automatic": "自动"}.get((settings or {}).get("task_mode"), "—")
+            values = (str(record["id"]), record_datetime(record["created_utc"]),
+                      f'{record["center_hz"]/1e6:.6f}', f'{record["bandwidth_hz"]/1e6:.6f}',
+                      str(record["class_name"]), f'{record["confidence"]:.1%}', mode)
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QtWidgets.QTableWidgetItem(value))
+        self.table.setCurrentCell(-1, -1)
+        self._select_record()
+        self.previous_page.setEnabled(page > 0)
+        self.next_page.setEnabled(len(records) > self.PAGE_SIZE)
+        self.status.setText(f"第 {page + 1} 页 · 本页 {len(self.records)} 条（最新在前）")
+
+    def _selected(self):
+        row = self.table.currentRow()
+        return self.records[row] if 0 <= row < len(self.records) and self.table.selectedItems() else None
+
+    def _select_record(self):
+        record = self._selected()
+        self.load_button.setEnabled(record is not None and self.store is not None)
+        if record is None:
+            self.model.setText("选择记录查看模型来源")
+        else:
+            self.model.setText(f'模型：{Path(str(record["model_path"]).replace(chr(92), "/")).name}\n'
+                               f'SHA-256：{record["model_sha256"] or "未记录"}')
+        self.model.setToolTip(str(record["model_path"]) if record else "")
+
+    def load_selected(self):
+        record = self._selected()
+        if record is not None and self.store is not None:
+            self.replay.replay_record(record, self.store)
+
+    def hideEvent(self, event):
+        self.replay._stop_playback()
+        super().hideEvent(event)
+
+    def shutdown(self):
+        self.replay.clear_record()
+        self.replay.store = None
+        if self.store is not None:
+            self.store.close()
+            self.store = None
+        self.records = []
+        self.table.setRowCount(0)
+        self.previous_page.setEnabled(False)
+        self.next_page.setEnabled(False)
+        self.load_button.setEnabled(False)

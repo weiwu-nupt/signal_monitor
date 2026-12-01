@@ -4,6 +4,10 @@ from pathlib import Path
 
 SETTINGS_PATH = Path(__file__).resolve().parent / 'results' / 'recognition_settings.json'
 
+def selected_checkpoint():
+    from sigrec_model import discover_sigrec_checkpoint
+    return remembered_checkpoint() or discover_sigrec_checkpoint()
+
 
 def remembered_checkpoint(path=SETTINGS_PATH):
     try:

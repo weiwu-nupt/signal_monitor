@@ -8,7 +8,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from .controller import ReceiverController, RxMode
 from .mode_pages import FFMPage
 from .rx_config import RxConfig
-from .rx_dialog import ReceiverConfigDialog
+from .rx_dialog import FpgaUdpDialog, ReceiverConfigDialog
 from .theme import APP_STYLE
 
 
@@ -72,6 +72,8 @@ class ReceiverPagesManager(QtCore.QObject):
 
         # 参数配置
         m_cfg = mbar.addMenu("参数配置")
+        act_fpga = m_cfg.addAction("查看 FPGA UDP 频谱（诊断）…")
+        act_fpga.triggered.connect(self._open_fpga_udp)
         act_rx = m_cfg.addAction("接收机配置...")
         act_rx.triggered.connect(self._open_cfg_dialog)
         act_database = m_cfg.addAction("PostgreSQL 数据库设置…")
@@ -80,44 +82,33 @@ class ReceiverPagesManager(QtCore.QObject):
         self.act_disconnect = m_cfg.addAction("断开接收机")
         self.act_disconnect.triggered.connect(self.controller.disconnect_receiver)
 
-        m_file = mbar.addMenu("读取文件")
-        m_file.addAction("打开 IQ 文件并循环回放…", self._open_iq_file)
-        m_file.addAction("查看识别记录…", self._show_history)
-        m_file.addAction("返回接收机", self._show_receiver)
-        self.replay_page = None
-
-    def _show_replay(self):
-        if self.replay_page is None:
-            from .file_replay import FileReplayPage
-            self.replay_page = FileReplayPage()
-            self.stack.addWidget(self.replay_page)
-        self.stack.setCurrentWidget(self.replay_page)
-        return self.replay_page
-
-    def _open_iq_file(self):
-        page = self._show_replay()
-        if page.worker is None:
-            page.choose_file()
-        else:
-            self._flash_status("请先停止当前文件回放，再选择其他文件")
+        self.history_page = None
+        mbar.addAction("数据库回放", self._show_history)
 
     def _show_receiver(self):
-        if self.replay_page is not None:
-            self.replay_page.stop()
         self.stack.setCurrentWidget(self.pages[RxMode.FFM])
 
     def _show_history(self):
-        from .recognition_history import RecognitionHistoryDialog
-        from recognition_store import database_url
-        RecognitionHistoryDialog(database_url(), self.win).exec()
+        if self.history_page is None:
+            from .recognition_history import RecognitionHistoryPage
+            self.history_page = RecognitionHistoryPage()
+            self.history_page.return_to_monitor.connect(self._show_receiver)
+            self.stack.addWidget(self.history_page)
+        self.stack.setCurrentWidget(self.history_page)
+        if self.history_page.store is None:
+            QtCore.QTimer.singleShot(0, self.history_page.refresh)
 
     def _open_database_settings(self):
         from .database_settings import PostgreSQLSettingsDialog
-        PostgreSQLSettingsDialog(self.win).exec()
+        if PostgreSQLSettingsDialog(self.win).exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            if self.history_page is not None:
+                self.history_page.shutdown()
+                if self.stack.currentWidget() is self.history_page:
+                    self.history_page.refresh()
 
     def shutdown(self):
-        if self.replay_page is not None:
-            self.replay_page.shutdown()
+        if self.history_page is not None:
+            self.history_page.shutdown()
 
     def _open_cfg_dialog(self):
         dlg = ReceiverConfigDialog(self.cfg, self.win)
@@ -125,6 +116,15 @@ class ReceiverPagesManager(QtCore.QObject):
             rx, local, port = dlg.values()
             self.lbl_target.setText(f"{rx}:{port}")
             self.controller.connect_receiver(rx, local, port)
+
+    def _open_fpga_udp(self):
+        dialog = FpgaUdpDialog(self.win)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        board, listen, mask, tx_port = dialog.values()
+        if self.controller.connect_fpga_udp(board, listen, mask=mask, board_tx_port=tx_port):
+            self.lbl_target.setText(f"UDP {board[0]}:{board[1]} → 本机:{listen[1]}")
+            self._show_receiver()
 
     # -------- 状态回调 --------
 
@@ -195,12 +195,24 @@ class _StandaloneWindow(QtWidgets.QMainWindow):
 
         self.setFont(QtGui.QFont("Microsoft YaHei", 10))
         self.controller = ReceiverController(self)
+        self._close_after_fpga = False
         self.mgr = attach_receiver_pages(self, controller=self.controller)
 
     def closeEvent(self, event):
+        if self.controller.fpga_recognizing:
+            event.ignore()
+            if not self._close_after_fpga:
+                self._close_after_fpga = True
+                self.controller.runningChanged.connect(self._finish_close_after_fpga)
+                self.controller.stop()
+            return
         self.mgr.shutdown()
         self.controller.disconnect_receiver()
         super().closeEvent(event)
+
+    def _finish_close_after_fpga(self, running):
+        if not running:
+            QtCore.QTimer.singleShot(0, self.close)
 
 
 def main():

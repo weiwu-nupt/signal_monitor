@@ -1,9 +1,20 @@
-"""FFM spectrum interaction adapted from signal_analyse; levels stay in dBµV."""
+"""FFM spectrum interaction adapted from signal_analyse."""
 from collections import deque
 import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import QRectF, Qt
+
+
+def constrain_frequency_view(plot, start, stop, resolution_hz=0):
+    """Clamp zoom and pan to the configured or recorded frequency coverage."""
+    span = stop - start
+    if span <= 0:
+        raise ValueError("频率范围无效")
+    view = plot.getViewBox()
+    view.enableAutoRange(x=False)
+    minimum = min(span, max(1.0, span / 16384, 2 * resolution_hz))
+    view.setLimits(xMin=start, xMax=stop, minXRange=minimum, maxXRange=span)
 
 
 class FrequencyAxis(pg.AxisItem):
@@ -131,9 +142,10 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.values = np.empty(0, dtype=np.float32)
         self.display_values = np.empty(0, dtype=np.float32)
         self.frequency_limits = None
+        self._pixel_peak_trace = False
         self.setMenuEnabled(False)
         self.hideButtons()
-        self.setLabel("left", "电平", units="dBµV")
+        self.set_fpga_units(False)
         self.showGrid(x=True, y=True, alpha=.28)
         self.setDownsampling(auto=True, mode="peak")
         self.setClipToView(True)
@@ -148,6 +160,8 @@ class FFMSpectrumPlot(pg.PlotWidget):
             axis.setTextPen(pg.mkPen("#a9c1dc"))
             axis.setStyle(tickTextOffset=8)
         self.getViewBox().sigRangeChanged.connect(self._sync_frequency_ticks)
+        self.getViewBox().sigXRangeChanged.connect(self._render_on_view_changed)
+        self.getViewBox().sigResized.connect(self._render_on_view_changed)
 
         self.hover_line = pg.InfiniteLine(
             angle=90, movable=False, pen=pg.mkPen("#35d955", width=1.2))
@@ -167,6 +181,23 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self._mouse_proxy = pg.SignalProxy(self.scene().sigMouseMoved, rateLimit=30, slot=self._mouse_moved)
         self.setToolTip("滚轮横向缩放，左键拖动平移；双击恢复频率范围。纵轴使用参考电平和电平跨度调整。")
 
+    def set_fpga_units(self, enabled):
+        self.set_level_unit("FFT 功率" if enabled else "电平", "dB" if enabled else "dBµV")
+
+    def set_level_unit(self, label, unit):
+        self.level_unit = unit
+        self.setLabel("left", label, units=unit)
+
+    def set_pixel_peak_trace(self, enabled):
+        if enabled != self._pixel_peak_trace:
+            self._pixel_peak_trace = enabled
+            self.curve.setDownsampling(ds=1, auto=not enabled, method="peak")
+            self.curve.setClipToView(not enabled)
+
+    def _render_on_view_changed(self, *_):
+        if self._pixel_peak_trace:
+            self.render_trace()
+
     def _sync_frequency_ticks(self, _view, ranges):
         start, end = ranges[0]
         spacing = max(1e-6, (end - start) / 8)
@@ -178,12 +209,9 @@ class FFMSpectrumPlot(pg.PlotWidget):
                             factor=axis._view_factor, unit=axis._view_unit))
                        for index in range(9)]])
 
-    def set_frequency_range(self, start, stop):
-        if stop <= start:
-            raise ValueError("频率范围无效")
+    def set_frequency_range(self, start, stop, *, resolution_hz=0):
+        constrain_frequency_view(self, start, stop, resolution_hz)
         self.frequency_limits = (start, stop)
-        span = stop - start
-        self.setLimits(xMin=start, xMax=stop, minXRange=max(1, span / 16384), maxXRange=span)
         self.reset_view()
 
     def reset_view(self):
@@ -211,7 +239,17 @@ class FFMSpectrumPlot(pg.PlotWidget):
             self.render_trace()
 
     def render_trace(self):
-        self.curve.setData(self.frequencies, self.display_values)
+        frequencies, values = self.frequencies, self.display_values
+        if self._pixel_peak_trace and frequencies.size:
+            view = self.getViewBox()
+            left, right = frequencies.searchsorted(view.viewRange()[0])
+            frequencies, values = frequencies[left:right], values[left:right]
+            pixel_width = max(16, int(view.width()))
+            if values.size > 2 * pixel_width:
+                edges = np.linspace(0, values.size, pixel_width + 1, dtype=np.intp)
+                values = np.maximum.reduceat(values, edges[:-1])
+                frequencies = frequencies[(edges[:-1] + edges[1:] - 1) // 2]
+        self.curve.setData(frequencies, values)
 
     def set_trace_mode(self, mode):
         if mode == self.processor.mode:
@@ -258,7 +296,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.hover_line.setPos(frequency)
         self.hover_dot.setData([frequency], [level])
         (left, right), (bottom, top) = view.viewRange()
-        self.level_label.setText(f"{level:.2f} dBµV")
+        self.level_label.setText(f"{level:.2f} {self.level_unit}")
         self.level_label.setPos(frequency, level)
         spacing = max(1e-6, (right - left) / 8)
         self.frequency_label.setText(

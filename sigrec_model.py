@@ -2,7 +2,9 @@
 import ast
 from pathlib import Path
 
-DEFAULT_REFERENCE_DIR = Path(__file__).resolve().parent.parent / 'sigRec'
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_REFERENCE_DIR = PROJECT_DIR.parent / 'sigRec'
+BUNDLED_CHECKPOINT = PROJECT_DIR / 'models' / 'best_resnet_openset.pth'
 
 
 def training_paths(script):
@@ -35,7 +37,11 @@ def training_paths(script):
     return values
 
 
-def discover_sigrec_checkpoint(reference_dir=DEFAULT_REFERENCE_DIR):
+def discover_sigrec_checkpoint(reference_dir=None):
+    if reference_dir is None:
+        if BUNDLED_CHECKPOINT.is_file():
+            return str(BUNDLED_CHECKPOINT)
+        reference_dir = DEFAULT_REFERENCE_DIR
     # Prefer the user's requested six-class model. The five-class training
     # output remains a fallback; explicit remembered selections take priority.
     for script in ('signal_openmax.py', 'signal_classify_resnet.py'):

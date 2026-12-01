@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 from typing import Dict, List, Optional
 
 from PyQt6 import QtCore
 
-from .rx_protocol import DataProtocolParser, AnyData
+from .rx_protocol import DataProtocolParser, SpectrumData
 
 
 class UdpPort(QtCore.QObject):
@@ -34,7 +35,7 @@ class UdpPort(QtCore.QObject):
     errorOccurred = QtCore.pyqtSignal(str)
 
     def __init__(self, port: int, bind_ip: str = "0.0.0.0",
-                 parent: Optional[QtCore.QObject] = None):
+                 parent: Optional[QtCore.QObject] = None, *, accepts_spectrum=None):
         super().__init__(parent)
         self.port = port
         self.bind_ip = bind_ip
@@ -42,6 +43,7 @@ class UdpPort(QtCore.QObject):
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._parser = DataProtocolParser()
+        self._accepts_spectrum = accepts_spectrum
 
     def start(self) -> None:
         if self._running:
@@ -85,7 +87,12 @@ class UdpPort(QtCore.QObject):
                 continue
             except OSError:
                 break
+            received_at = time.monotonic()
             for obj in self._parser.parse_datagram(data):
+                if isinstance(obj, SpectrumData):
+                    if self._accepts_spectrum and not self._accepts_spectrum(received_at):
+                        continue
+                    obj.received_at = received_at
                 self.dataReceived.emit(self.port, obj)
 
 
@@ -100,12 +107,20 @@ class UdpManager(QtCore.QObject):
         super().__init__(parent)
         self.bind_ip = bind_ip
         self._ports: Dict[int, UdpPort] = {}
+        self._spectrum_gate = (False, 0.0)
+
+    def freeze_spectra(self, frozen: bool):
+        self._spectrum_gate = (frozen, time.monotonic())
+
+    def accepts_spectrum(self, received_at):
+        frozen, newer_than = self._spectrum_gate
+        return not frozen and (received_at is None or received_at >= newer_than)
 
     def open_ports(self, ports: List[int]) -> None:
         for p in ports:
             if p in self._ports:
                 continue
-            up = UdpPort(p, self.bind_ip)
+            up = UdpPort(p, self.bind_ip, accepts_spectrum=self.accepts_spectrum)
             up.dataReceived.connect(self.dataReceived)
             up.errorOccurred.connect(self.errorOccurred)
             up.start()

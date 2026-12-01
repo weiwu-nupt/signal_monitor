@@ -125,6 +125,8 @@ class FFMPanel(QtWidgets.QWidget):
         self.step = combo(frequency, "频谱步进", [(f"{x} kHz", float(x)) for x in FFM_STEPS_KHZ], 12.5)
 
         self.ref = number(level, "参考电平（dBµV）", -256, 256, 120, 1)
+        self._ref_caption = self.ref.parentWidget().layout().itemAt(0).widget()
+        self._level_unit = "dBµV"
         self.lvspan = number(level, "电平跨度（dB/格）", 1, 50, 20, 0)
         self.range_hint = QtWidgets.QLabel()
         self.range_hint.setObjectName("muted")
@@ -160,10 +162,15 @@ class FFMPanel(QtWidgets.QWidget):
             editor.textChanged.connect(self._update_range_hint)
         self._update_range_hint()
 
+    def set_fpga_units(self, enabled):
+        self._level_unit = "dB" if enabled else "dBµV"
+        self._ref_caption.setText(f"参考电平（{self._level_unit}）")
+        self._update_range_hint()
+
     def _update_range_hint(self):
         try:
             top, spacing, count = self.display_scale()
-            self.range_hint.setText(f"显示范围：{top - spacing * count:g} ～ {top:g} dBµV")
+            self.range_hint.setText(f"显示范围：{top - spacing * count:g} ～ {top:g} {self._level_unit}")
         except ValueError:
             self.range_hint.setText("请输入有效的电平参数")
 

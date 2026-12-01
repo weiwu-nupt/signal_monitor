@@ -15,7 +15,7 @@ from recognition_schedule import target_batches, classify_target
 from fpga_closed_loop import TargetFilter
 from .recognition_controls import RecognitionBandwidth
 from .mode_views import WaterfallPlot
-from .ffm_spectrum import TraceProcessor
+from .ffm_spectrum import TraceProcessor, constrain_frequency_view
 from signal_tracks import SignalTracker
 from ddc_rates import prepare_targets
 from dataclasses import replace
@@ -820,14 +820,12 @@ class FileReplayPage(QtWidgets.QWidget):
         span = min(self.band.value()*1e6, self.info.sample_rate)
         low = self.center.value()*1e6 - span/2
         high = low + span
-        self.spectrum.setLimits(xMin=low, xMax=high,
-                                minXRange=max(1, span/16384), maxXRange=span)
+        constrain_frequency_view(self.spectrum, low, high)
         self.spectrum.setXRange(low, high, padding=0)
         # The image still represents all sampled bins; clip its viewport only.
         sampled_low = self.center.value()*1e6 - self.info.sample_rate/2
         self.waterfall.set_freq_range(sampled_low, sampled_low+self.info.sample_rate)
-        self.waterfall.setLimits(xMin=low, xMax=high,
-                                 minXRange=max(1, span/16384), maxXRange=span)
+        constrain_frequency_view(self.waterfall, low, high)
         self.waterfall.setXRange(low, high, padding=0)
         self.worker = ReplayWorker(self.info, self.center.value()*1e6,
                                    self.band.value()*1e6, self.threshold.value(), self.checkpoint)

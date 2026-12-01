@@ -69,8 +69,11 @@ def model_digest(path):
 
 class _SQLiteRecognitionStore:
     """Own one connection on its worker thread; concurrent readers use WAL."""
-    def __init__(self, path=DEFAULT_DATABASE):
+    def __init__(self, path=DEFAULT_DATABASE, *, read_only=False):
         self.path = Path(path)
+        if read_only:
+            self.connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path, timeout=5)
         try:
@@ -197,7 +200,7 @@ class _SQLiteRecognitionStore:
 
 class _PostgreSQLRecognitionStore:
     """Network-safe record store.  IQ is retained in PostgreSQL BYTEA data."""
-    def __init__(self, dsn):
+    def __init__(self, dsn, *, read_only=False):
         try:
             import psycopg2
             from psycopg2.extras import RealDictCursor
@@ -208,7 +211,10 @@ class _PostgreSQLRecognitionStore:
         self.dsn = str(dsn)
         self.connection = psycopg2.connect(self.dsn, connect_timeout=5)
         try:
-            self._create_schema()
+            if read_only:
+                self.connection.set_session(readonly=True, autocommit=True)
+            else:
+                self._create_schema()
         except BaseException:
             self.connection.close()
             raise
@@ -325,11 +331,11 @@ class _PostgreSQLRecognitionStore:
 
 class RecognitionStore:
     """Select PostgreSQL for normal operation; paths retain SQLite test support."""
-    def __init__(self, database=None):
+    def __init__(self, database=None, *, read_only=False):
         self.database = database_url() if database is None else database
-        self._impl = (_PostgreSQLRecognitionStore(self.database)
+        self._impl = (_PostgreSQLRecognitionStore(self.database, read_only=read_only)
                       if isinstance(self.database, str) and self.database.startswith(('postgres://', 'postgresql://'))
-                      else _SQLiteRecognitionStore(self.database))
+                      else _SQLiteRecognitionStore(self.database, read_only=read_only))
 
     @property
     def connection(self):

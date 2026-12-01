@@ -100,6 +100,20 @@ class FileTests(unittest.TestCase):
                 self.assertEqual(dialog.frame_slider.value(), 1)
                 self.assertIn('第 2/2 帧', dialog.frame_label.text())
                 self.assertEqual(dialog.plot.getViewBox().viewRange(), before)
+                lo, hi = 700100000 - 160000, 700100000 + 160000
+                plot = dialog.plot
+                view = plot.getViewBox()
+                view.setXRange(lo - 1e6, hi + 1e6, padding=0)
+                for distance in (1e6, -1e6):
+                    view.scaleBy((.25, 1))
+                    view.translateBy(x=distance)
+                    start, end = view.viewRange()[0]
+                    self.assertGreaterEqual(start, lo-.01)
+                    self.assertLessEqual(end, hi+.01)
+                self.assertLess(np.ptp(view.viewRange()[0]), hi-lo)
+                dialog.auto_adjust_button.click()
+                np.testing.assert_allclose(view.viewRange()[0], [lo, hi], rtol=0, atol=.01)
+                self.assertEqual(plot.getAxis("left").labelUnits, "dBFS/bin")
             finally:
                 dialog.close()
                 app.processEvents()

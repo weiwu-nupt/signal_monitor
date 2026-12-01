@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+import time
 from typing import List, Optional
 
 from PyQt6 import QtCore
@@ -204,6 +205,8 @@ class ReceiverController(QtCore.QObject):
     errorOccurred = QtCore.pyqtSignal(str)
     recognitionFilterChanged = QtCore.pyqtSignal(object)
     recognitionTargetsReady = QtCore.pyqtSignal(object)
+    fpgaSpectrumReady = QtCore.pyqtSignal(object)
+    fpgaStreamChanged = QtCore.pyqtSignal(bool)
 
     def __init__(self, parent: Optional[QtCore.QObject] = None):
         super().__init__(parent)
@@ -218,9 +221,17 @@ class ReceiverController(QtCore.QObject):
         self.recognition_filter = TargetFilter()
         self.recognition_rate_multiplier = 4.0
         self._recognition_source = None
+        self._fpga_udp = None
+        self._fpga_control = None
+        self._fpga_worker = None
+        self._fpga_stop_requested = False
+        self._fpga_wait_since = None
+        self._fpga_timer = QtCore.QTimer(self)
+        self._fpga_timer.setInterval(25)
+        self._fpga_timer.timeout.connect(self._poll_fpga_udp)
 
         self.tcp.connected.connect(lambda: self.connectedChanged.emit(True))
-        self.tcp.disconnected.connect(lambda: self.connectedChanged.emit(False))
+        self.tcp.disconnected.connect(self._on_receiver_disconnected)
         self.tcp.errorOccurred.connect(self.errorOccurred)
         self.tcp.responseReceived.connect(
             lambda s: self.statusMessage.emit(f"[RX响应] {s}"))
@@ -251,6 +262,11 @@ class ReceiverController(QtCore.QObject):
 
     def connect_receiver(self, ip: str, local_ip: str,
                          tcp_port: int = 5025) -> None:
+        if self._fpga_worker is not None:
+            self.errorOccurred.emit("请先停止 FPGA 识别，再切换接收机连接")
+            return
+        if self.fpga_udp_active:
+            self.disconnect_receiver()
         self._local_ip = local_ip
         self._tcp_port = tcp_port
         self.statusMessage.emit(f"连接接收机 {ip}:{tcp_port} ...")
@@ -261,8 +277,108 @@ class ReceiverController(QtCore.QObject):
         self.udp.close_all()
         self.tcp.close()
 
+    @QtCore.pyqtSlot()
+    def _on_receiver_disconnected(self):
+        if not self.fpga_udp_active:
+            self.stop()
+            self.connectedChanged.emit(False)
+
     def is_connected(self) -> bool:
-        return self.tcp.is_connected()
+        return self.fpga_udp_active or self.tcp.is_connected()
+
+    @property
+    def fpga_udp_active(self) -> bool:
+        return self._fpga_udp is not None
+
+    def connect_fpga_udp(self, board, listen, *, mask=3, board_tx_port=None) -> bool:
+        from .kudp_receiver import KudpSpectrumReceiver
+
+        if self._fpga_worker is not None:
+            self.errorOccurred.emit("请先停止 FPGA 识别，再更改连接")
+            return False
+        self.disconnect_receiver()
+        try:
+            self._fpga_udp = KudpSpectrumReceiver(board, listen, mask=mask, board_tx_port=board_tx_port)
+        except OSError as error:
+            self.errorOccurred.emit(f"FPGA UDP 启动失败：{error}")
+            return False
+        self._mode = RxMode.FFM
+        self._running = True
+        self._fpga_wait_since = time.monotonic()
+        self.fpgaStreamChanged.emit(True)
+        self.connectedChanged.emit(True)
+        self.runningChanged.emit(True)
+        self.statusMessage.emit(f"正在订阅 FPGA {board[0]}:{board[1]}，等待完整频谱")
+        self._fpga_timer.start()
+        return True
+
+    def _poll_fpga_udp(self):
+        stream = self._fpga_udp
+        if stream is None:
+            return
+        if stream.error is not None:
+            if self._fpga_stop_requested:
+                return
+            self._stop_internal()
+            self.errorOccurred.emit(f"FPGA UDP 接收失败：{stream.error}")
+            return
+        if stream.spectra_frozen:
+            return
+        frame = stream.take_frame()
+        now = time.monotonic()
+        if frame is not None:
+            if self._fpga_wait_since is not None:
+                self.statusMessage.emit("正在接收 FPGA UDP 频谱")
+            self._fpga_wait_since = None
+            self._fpga_last_frame = now
+            self.fpgaSpectrumReady.emit(frame)
+        elif self._fpga_wait_since is None and now - self._fpga_last_frame > 2:
+            self._fpga_wait_since = now
+            self.statusMessage.emit("FPGA UDP 暂无完整频谱，检查网络和监听端口")
+        elif self._fpga_wait_since is not None and now - self._fpga_wait_since > 2:
+            self._fpga_wait_since = now
+            self.statusMessage.emit("FPGA UDP 尚未收到完整频谱，检查网络和监听端口")
+
+    def set_fpga_narrow_dc_filter(self, enabled):
+        if self._fpga_udp is not None:
+            self._fpga_udp.suppress_narrow_dc = enabled
+
+    @property
+    def fpga_recognizing(self):
+        return self._fpga_worker is not None
+
+    def create_fpga_recognition(self, config):
+        from .fpga_recognition import FPGARecognitionWorker
+        from .kudp_receiver import KudpSpectrumReceiver
+
+        if self.fpga_udp_active or not self.tcp.is_connected() or self._mode != RxMode.FFM or not self._running:
+            raise RuntimeError("请先连接接收机并启动 FFM 频谱")
+        if self._fpga_worker is not None:
+            raise RuntimeError("已有识别任务")
+        # Match the SDK relay: keep a coarse subscription lease for the RESULT
+        # session, without forwarding any FPGA spectrum to the application.
+        self._fpga_control = KudpSpectrumReceiver(config.board, config.listen, mask=1,
+                                                  board_tx_port=config.board_tx_port,
+                                                  control_only=True)
+        worker = FPGARecognitionWorker(self._fpga_control, config, self)
+        self._fpga_worker = worker
+        worker.stopped.connect(self._fpga_recognition_stopped)
+        return worker
+
+    def freeze_receiver_spectrum(self, frozen):
+        self.udp.freeze_spectra(frozen)
+
+    @QtCore.pyqtSlot(str)
+    def _fpga_recognition_stopped(self, error):
+        self._fpga_worker = None
+        control, self._fpga_control = self._fpga_control, None
+        if control is not None:
+            control.close()
+        if self._fpga_stop_requested:
+            self._fpga_stop_requested = False
+            self._stop_internal()
+        elif not error:
+            self.freeze_receiver_spectrum(False)
 
     @property
     def current_mode(self) -> Optional[RxMode]:
@@ -271,6 +387,9 @@ class ReceiverController(QtCore.QObject):
     # -------- 模式下发 --------
 
     def apply_mode(self, mode: RxMode, config) -> None:
+        if self._fpga_worker is not None:
+            self.errorOccurred.emit("请先停止实时识别，再应用接收机配置")
+            return
         if mode == RxMode.FFM:
             try:
                 config.validate()
@@ -279,6 +398,10 @@ class ReceiverController(QtCore.QObject):
                 return
         if not self.is_connected():
             self.errorOccurred.emit("未连接接收机, 无法切换模式")
+            return
+
+        if self.fpga_udp_active:
+            self.statusMessage.emit("已应用 FPGA 频谱显示配置")
             return
 
         # 切模式前停止当前业务
@@ -417,6 +540,8 @@ class ReceiverController(QtCore.QObject):
     # -------- 启停 --------
 
     def start(self) -> None:
+        if self.fpga_udp_active:
+            return
         if not self.is_connected():
             self.errorOccurred.emit("未连接, 无法开始")
             return
@@ -429,8 +554,24 @@ class ReceiverController(QtCore.QObject):
         self._stop_internal()
 
     def _stop_internal(self) -> None:
-        if self.is_connected():
+        if self._fpga_worker is not None:
+            self._fpga_stop_requested = True
+            self._fpga_worker.cancelled.set()
+            self.statusMessage.emit("正在停止 FPGA 识别及 XDMA 采集…")
+            return
+        if self.fpga_udp_active:
+            self._fpga_timer.stop()
+            stream, self._fpga_udp = self._fpga_udp, None
+            stream.close()
+            self._running = False
+            self.fpgaStreamChanged.emit(False)
+            self.runningChanged.emit(False)
+            self.connectedChanged.emit(False)
+            self.statusMessage.emit("已停止 FPGA UDP 频谱订阅")
+            return
+        if self.tcp.is_connected():
             self.tcp.send(scpi.trace_off())
+        self.freeze_receiver_spectrum(False)
         if self._running:
             self._running = False
             self.runningChanged.emit(False)
@@ -449,7 +590,8 @@ class ReceiverController(QtCore.QObject):
         elif isinstance(obj, ScanData):
             self.scanReady.emit(obj)
         elif isinstance(obj, SpectrumData):
-            self.spectrumReady.emit(obj)
+            if self.udp.accepts_spectrum(obj.received_at):
+                self.spectrumReady.emit(obj)
         elif isinstance(obj, LevelData):
             self.levelReady.emit(obj)
         elif isinstance(obj, AudioData):

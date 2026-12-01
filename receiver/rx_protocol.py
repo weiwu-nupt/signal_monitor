@@ -96,6 +96,7 @@ class SpectrumData:
     count: int
     levels_db: np.ndarray     # float32, 已 *0.1
     meta: Optional[Metadata] = None
+    received_at: Optional[float] = None
 
     @property
     def freq_axis_hz(self) -> np.ndarray:

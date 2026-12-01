@@ -1,6 +1,8 @@
 import unittest
 from dataclasses import asdict
-from unittest.mock import patch
+from types import SimpleNamespace
+from threading import Event
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -8,8 +10,11 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from receiver.controller import FFMConfig, RxMode
 from receiver.ffm_spectrum import FrequencyAxis, TraceProcessor
 from receiver.integrate import _StandaloneWindow
+from receiver.kudp_protocol import NB, WB
+from receiver.kudp_receiver import KudpSpectrum
 from receiver.mode_views import WaterfallPlot
 from receiver.rx_protocol import SpectrumData
+from fpga_closed_loop import Target
 
 
 class TraceTests(unittest.TestCase):
@@ -59,9 +64,10 @@ class WindowTests(unittest.TestCase):
     def test_actions_are_in_sidebar_and_apply_starts(self):
         buttons = self.page.findChildren(QtWidgets.QPushButton)
         self.assertNotIn("开始", [button.text() for button in buttons])
-        self.assertTrue(self.page.right_sidebar.isAncestorOf(self.page.btn_apply))
-        self.assertTrue(self.page.right_sidebar.isAncestorOf(self.page.btn_pause))
-        self.assertTrue(self.page.right_sidebar.isAncestorOf(self.page.btn_stop))
+        self.assertTrue(self.page.monitor_tab.isAncestorOf(self.page.btn_apply))
+        self.assertTrue(self.page.monitor_tab.isAncestorOf(self.page.btn_pause))
+        self.assertTrue(self.page.monitor_tab.isAncestorOf(self.page.btn_stop))
+        self.assertGreaterEqual(self.page.monitor_tab.layout().contentsMargins().top(), 10)
         self.assertEqual(
             self.page.btn_apply.sizePolicy().horizontalPolicy(),
             QtWidgets.QSizePolicy.Policy.Fixed)
@@ -106,6 +112,225 @@ class WindowTests(unittest.TestCase):
         self.assertIsInstance(self.page.waterfall.getAxis("bottom"), FrequencyAxis)
         np.testing.assert_allclose(
             self.page.spectrum.viewRange()[0], self.page.waterfall.viewRange()[0])
+
+    def test_fpga_spectra_use_the_applied_rf_center_and_fine_trace_retains_peaks(self):
+        self.page.panel.center.setText(750_000_000)
+        self.assertTrue(self.page._on_apply())
+        self.page._fpga_stream_changed(True)
+        spectrum = self.page.spectrum
+        for kind, spacing in ((NB, 781.25), (WB, 50_000)):
+            offsets = np.arange(-204_800_000, 204_800_000, spacing)
+            peak = np.searchsorted(offsets, -6_400_000)
+            levels = np.full(len(offsets), 40, dtype=np.float32)
+            levels[peak], levels[peak + 1] = 90, 0
+            self.page._on_fpga_spectrum(KudpSpectrum(kind, 1, offsets, levels, ()))
+            self.assertEqual(spectrum.frequencies[np.argmax(spectrum.values)], 743_600_000)
+            self.assertEqual(spectrum.values[np.argmax(spectrum.values) + 1], 0)
+            if kind == NB:
+                drawn_x, drawn_y = spectrum.curve.getData()
+                self.assertLess(len(drawn_x), len(spectrum.frequencies))
+                self.assertEqual((np.min(drawn_y), np.max(drawn_y)), (40, 90))
+                spectrum.setXRange(743_580_000, 743_620_000, padding=0)
+                drawn_x, drawn_y = spectrum.curve.getData()
+                self.assertEqual(drawn_x[np.argmax(drawn_y)], 743_600_000)
+                self.assertEqual(np.min(drawn_y), 0)
+
+    def test_live_recognition_keeps_t0_plot_and_marks_types_until_round_done(self):
+        jobs = []
+        page = self.page
+        page.controller._mode = RxMode.FFM
+        page._live_worker = SimpleNamespace(cancelled=Event(), submit=lambda *job: jobs.append(job))
+        freq = np.array([-1e6, 0, 1e6])
+        first = SpectrumData(2_000_000_000, 320_000_000, 0, 3, np.array([10, 20, 30]))
+        second = SpectrumData(2_000_000_000, 320_000_000, 0, 3, np.array([40, 50, 60]))
+        with patch.object(page.controller, "freeze_receiver_spectrum") as freeze:
+            page._on_spectrum(first)
+            page._on_fpga_targets([
+                (1, Target("narrow", 0, -1_000_000, 5_000_000, 0), "待下发"),
+                (2, Target("wide", 0, 1_000_000, 5_000_001, 0), "待下发"),
+            ])
+            page._on_fpga_spectrum(KudpSpectrum(WB, 1, freq, np.array([9, 9, 9]), ()))
+            page._on_spectrum(second)
+            self.assertEqual(len(jobs), 1)
+            freeze.assert_called_once_with(True)
+            np.testing.assert_equal(page.spectrum.values, first.levels_db)
+            self.assertFalse(page.show_recognition.isChecked())
+            self.assertTrue(all(not region.isVisible() for region in page._fpga_regions))
+            page.show_recognition.setChecked(True)
+            self.assertTrue(all(region.isVisible() for region in page._fpga_regions))
+            page.show_recognition.setChecked(False)
+            self.assertTrue(all(not region.isVisible() for region in page._fpga_regions))
+            self.assertEqual(page.fpga_table.rowCount(), 2)
+            self.assertEqual(page.fpga_table.item(0, 3).foreground().color().name(), "#44bfff")
+            self.assertEqual(page.fpga_table.item(1, 3).foreground().color().name(), "#ffa64d")
+            page.recognition_bandwidth.narrow_peak.setValue(11.5)
+            page.recognition_bandwidth.center_ignore.setValue(80.0)
+            page.recognition_bandwidth.apply_detection_button.click()
+            self.assertEqual(jobs[0][0].narrow_peak_db, 10.0)
+            self.assertEqual(jobs[0][0].center_ignore_hz, 300_000)
+            page._on_fpga_round_done()
+            freeze.assert_called_with(False)
+            page._on_spectrum(second)
+            self.assertEqual(len(jobs), 2)
+            frame, rf_center, span, _ = jobs[1]
+            self.assertEqual((frame.message_id, frame.first_bin_hz, frame.bin_spacing_hz, rf_center, span),
+                             (2, 1.84e9, 160e6, 2e9, 320e6))
+            self.assertEqual(frame.narrow_peak_db, 11.5)
+            self.assertEqual(frame.center_ignore_hz, 80_000)
+            self.assertEqual(page.fpga_table.rowCount(), 0)
+            np.testing.assert_equal(page.spectrum.values, second.levels_db)
+
+    def test_recognition_marks_draw_when_enabled_before_detections_arrive(self):
+        page = self.page
+        page.show_recognition.setChecked(True)
+        page._on_fpga_targets([(1, Target("narrow", 0, 0, 25_000, 0), "待下发")])
+        self.assertTrue(page._fpga_regions[0].isVisible())
+
+    def test_click_spectrum_reveals_table_and_scrolls_to_the_matching_row(self):
+        from PyQt6 import QtTest
+
+        page = self.page
+        page.show_recognition.setChecked(True)
+        page.fpga_table.show()
+        self.window.show()
+        self.app.processEvents()
+        page._ffm_vertical_splitter.setSizes([420, 0, 0])
+        targets = [(i + 1, Target("narrow", 0, -140_000_000 + i*4_000_000, 2_000_000, 0),
+                    "待下发") for i in range(60)]
+        targets.append((61, Target("wide", 0, 88_000_000, 20_000_000, 0), "待下发"))
+        page._on_fpga_targets(targets)
+        view = page.spectrum.getViewBox()
+        frequency = 2e9 + targets[57][1].center_hz  # overlaps the wide target
+        y_min, y_max = view.viewRange()[1]
+        point = page.spectrum.mapFromScene(view.mapViewToScene(QtCore.QPointF(frequency, (y_min+y_max)/2)))
+        QtTest.QTest.mouseClick(page.spectrum.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=point)
+        self.app.processEvents()
+        self.assertEqual(page.fpga_table.currentRow(), 57)
+        self.assertEqual(page.fpga_table.currentItem().text(), "S058")
+        self.assertGreater(page._ffm_vertical_splitter.sizes()[-1], 0)
+        self.assertGreater(page.fpga_table.verticalScrollBar().value(), 0)
+
+    def test_hardware_bandwidth_description_has_no_manual_sample_rate(self):
+        control = self.page.recognition_bandwidth
+        self.assertTrue(control.rate_multiplier.isHidden())
+        self.assertTrue(control.summary.isHidden())
+        text = control.summary.text()
+        for expected in ("6.25 kHz–5 MHz", ">5 MHz 至 62.5 MHz", "126 路", "2 路"):
+            self.assertIn(expected, text)
+
+    def test_recognition_sidebar_tabs_and_imported_checkpoint(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        page = self.page
+        self.assertEqual([page.sidebar_tabs.tabText(i) for i in range(page.sidebar_tabs.count())],
+                         ["监视任务", "信号识别"])
+        page.sidebar_tabs.setCurrentIndex(1)
+        self.assertTrue(page.monitor_tab.isHidden())
+        self.assertFalse(page.recognition_panel.isAncestorOf(page.btn_apply))
+        self.assertEqual(page.task_mode.itemText(1), "指定信号（循环）")
+        self.assertTrue(page.recognition_status.isHidden())
+        page.task_mode.setCurrentIndex(1)
+        self.assertTrue(page.recognition_bandwidth.isHidden())
+        self.assertFalse(page.manual_targets.isHidden())
+        self.assertEqual(page.fpga_recognition_button.text(), "下发指定任务")
+        manual_labels = page.manual_targets.findChildren(QtWidgets.QLabel)
+        self.assertFalse(any("CSV" in label.text() for label in manual_labels))
+        self.assertTrue(any(button.text() == "导入 CSV"
+                            for button in page.manual_targets.findChildren(QtWidgets.QPushButton)))
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "custom.pth"
+            model.touch()
+            with (patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(model), "")),
+                  patch("recognition_settings.remember_checkpoint") as save):
+                page._import_model()
+            self.assertEqual(page._checkpoint, str(model.resolve()))
+            self.assertIn("custom.pth", page.model_status.text())
+            save.assert_called_once_with(model)
+
+    def test_fixed_targets_leave_the_monitor_spectrum_live(self):
+        page = self.page
+        page.controller._mode = RxMode.FFM
+        page._refresh_ms = 0
+        page._manual_run = True
+        jobs = []
+        page._live_worker = SimpleNamespace(cancelled=Event(), submit=lambda *job: jobs.append(job))
+        try:
+            for sequence in range(2):
+                frame = SpectrumData(2_000_000_000, 320_000_000, 0, 3,
+                                     np.array([10, 20, 30]) + sequence)
+                page._on_spectrum(frame)
+            self.assertEqual(jobs, [])
+            self.assertFalse(page._live_busy)
+            np.testing.assert_equal(page.spectrum.values, [11, 21, 31])
+        finally:
+            page._live_worker = None
+            page._manual_run = False
+
+    def test_recognition_starts_directly_with_fixed_capture_settings(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from receiver.xdma_capture import BUNDLED_RECORDER
+
+        page = self.page
+        targets = ((2_010_000_000, 200_000),)
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "custom.pth"
+            model.touch()
+            page._checkpoint = str(model)
+            for manual in (False, True):
+                with self.subTest(manual=manual):
+                    page.task_mode.setCurrentIndex(int(manual))
+                    worker = Mock()
+                    with (patch.object(page, "_on_start"),
+                          patch.object(page.manual_targets, "values", return_value=targets),
+                          patch.object(page.controller, "create_fpga_recognition", return_value=worker) as create,
+                          patch.object(QtWidgets.QDialog, "exec", side_effect=AssertionError("unexpected dialog"))):
+                        page._toggle_fpga_recognition()
+                    try:
+                        config = create.call_args.args[0]
+                        self.assertEqual(config.checkpoint, model.resolve())
+                        self.assertEqual(config.recorder, BUNDLED_RECORDER)
+                        self.assertEqual(config.scratch, Path("/tmp"))
+                        self.assertEqual(config.capture_mode, 1)
+                        self.assertTrue(config.sudo)
+                        self.assertEqual(config.board, ("192.168.5.20", 1234))
+                        self.assertEqual(config.listen, ("0.0.0.0", 8080))
+                        self.assertIsNone(config.board_tx_port)
+                        self.assertEqual(config.manual_rf_targets, targets if manual else None)
+                        worker.thread.start.assert_called_once_with()
+                        if manual:
+                            worker.submit.assert_called_once_with(None, *page._configured_band, None)
+                        else:
+                            worker.submit.assert_not_called()
+                    finally:
+                        page._on_fpga_recognition_stopped("")
+
+    def test_recognition_without_model_prompts_inline(self):
+        self.page._checkpoint = ""
+        with patch.object(self.page.controller, "create_fpga_recognition") as create:
+            self.page._toggle_fpga_recognition()
+        create.assert_not_called()
+        self.assertFalse(self.page.recognition_status.isHidden())
+        self.assertIn("导入模型", self.page.recognition_status.text())
+
+    def test_receiver_gate_rejects_queued_spectra_from_before_resume(self):
+        from time import monotonic
+
+        controller = self.page.controller
+        seen = []
+        controller.spectrumReady.connect(seen.append)
+        controller.freeze_receiver_spectrum(True)
+        during_freeze = SpectrumData(2_000_000_000, 320_000_000, 0, 3, np.zeros(3),
+                                     received_at=monotonic())
+        controller._on_udp_data(8000, during_freeze)
+        controller.freeze_receiver_spectrum(False)
+        controller._on_udp_data(8000, during_freeze)
+        fresh = SpectrumData(2_000_000_000, 320_000_000, 0, 3, np.zeros(3),
+                             received_at=monotonic())
+        controller._on_udp_data(8000, fresh)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], fresh)
 
     def test_hover_uses_separate_frequency_and_level_labels(self):
         plot = self.page.spectrum

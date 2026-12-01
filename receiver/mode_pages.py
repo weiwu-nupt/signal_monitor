@@ -14,14 +14,18 @@
 
 from __future__ import annotations
 
-from PyQt6 import QtCore, QtWidgets
+from pathlib import Path
+
+from PyQt6 import QtCore, QtGui, QtWidgets
 
 import math
 import numpy as np
+import pyqtgraph as pg
 
 from .controller import ReceiverController, RxMode
-from .ffm_spectrum import FFMSpectrumPlot, TraceProcessor
+from .ffm_spectrum import FFMSpectrumPlot, TraceProcessor, constrain_frequency_view
 from .inputs import NumberInput, NoWheelComboBox
+from .kudp_protocol import NB
 from .theme import APP_STYLE
 from .recognition_controls import RecognitionBandwidth
 from .mode_panels import (
@@ -68,7 +72,8 @@ class _BasePage(QtWidgets.QWidget):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
 
-        actions = QtWidgets.QHBoxLayout()
+        action_bar = QtWidgets.QWidget()
+        actions = QtWidgets.QHBoxLayout(action_bar)
         actions.setContentsMargins(8, 0, 8, 0)
         actions.setSpacing(6)
         self.btn_apply = QtWidgets.QPushButton("应用配置")
@@ -85,15 +90,9 @@ class _BasePage(QtWidgets.QWidget):
         actions.addWidget(self.btn_pause)
         actions.addWidget(self.btn_stop)
         actions.addStretch(1)
-        right_layout.addLayout(actions)
 
-        right = QtWidgets.QScrollArea()
-        right.setWidgetResizable(True)
-        right.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        right.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.panel = self._build_panel()
-        right.setWidget(self.panel)
-        right_layout.addWidget(right, 1)
+        right_layout.addWidget(self._sidebar_content(self._scroll_panel(self.panel), action_bar), 1)
         split.addWidget(self.right_sidebar)
         split.setStretchFactor(0, 4)
         split.setStretchFactor(1, 1)
@@ -109,6 +108,23 @@ class _BasePage(QtWidgets.QWidget):
 
         self._connect_signals()
         self.set_enabled_actions(False)
+
+    @staticmethod
+    def _scroll_panel(panel):
+        right = QtWidgets.QScrollArea()
+        right.setWidgetResizable(True)
+        right.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        right.setWidget(panel)
+        return right
+
+    def _sidebar_content(self, monitor, action_bar):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(action_bar)
+        layout.addWidget(monitor, 1)
+        return page
 
     # 子类实现
     def _build_display(self) -> QtWidgets.QWidget: ...
@@ -157,6 +173,7 @@ class _BasePage(QtWidgets.QWidget):
 class FFMPage(_BasePage):
     mode = RxMode.FFM
     title = ""
+    TARGET_COLORS = {"narrow": "#44bfff", "wide": "#ffa64d"}
 
     def _build_display(self):
         w = QtWidgets.QWidget()
@@ -177,6 +194,9 @@ class FFMPage(_BasePage):
         self.average_label.hide()
         self.average_count.hide()
         toolbar.addStretch()
+        self.show_recognition = QtWidgets.QCheckBox("显示识别标记")
+        self.show_recognition.setToolTip("只切换频谱标记，不影响识别和信号列表")
+        toolbar.addWidget(self.show_recognition)
         self.show_waterfall = QtWidgets.QCheckBox("显示瀑布图")
         toolbar.addWidget(self.show_waterfall)
         self.auto_adjust = QtWidgets.QPushButton("自动调整")
@@ -191,6 +211,7 @@ class FFMPage(_BasePage):
         layout.addLayout(toolbar)
 
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self._ffm_vertical_splitter = split
         self.spectrum = FFMSpectrumPlot()
         self.waterfall = WaterfallPlot(history_rows=200, display_bins=2048)
         self.waterfall.setBackground("#050a11")
@@ -203,6 +224,15 @@ class FFMPage(_BasePage):
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         split.setSizes([450, 300])
+        self.fpga_table = QtWidgets.QTableWidget(0, 5)
+        self.fpga_table.setHorizontalHeaderLabels(["编号", "射频中心 (MHz)", "带宽 (MHz)", "类型", "进度 / 识别结果"])
+        self.fpga_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.fpga_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.fpga_table.verticalHeader().setVisible(False)
+        self.fpga_table.horizontalHeader().setStretchLastSection(True)
+        split.addWidget(self.fpga_table)
+        split.setStretchFactor(2, 1)
+        self.fpga_table.hide()
         self.waterfall.hide()
         self.show_waterfall.toggled.connect(self.waterfall.setVisible)
         layout.addWidget(split, 1)
@@ -212,22 +242,109 @@ class FFMPage(_BasePage):
         return w
 
     def _build_panel(self):
+        from recognition_settings import selected_checkpoint
+        from .manual_targets import ManualTargetsEditor
+
         panel = FFMPanel()
-        self.recognition_bandwidth = RecognitionBandwidth()
+        self.recognition_panel = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(self.recognition_panel)
+        self.model_import = QtWidgets.QPushButton("导入模型…")
+        self.model_import.clicked.connect(self._import_model)
+        self.model_status = QtWidgets.QLabel()
+        self.model_status.setWordWrap(True)
+        self.model_status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.model_status.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._checkpoint = selected_checkpoint()
+        self._show_checkpoint(self._checkpoint)
+        layout.addWidget(self.model_import)
+        layout.addWidget(self.model_status)
+        mode_row = QtWidgets.QFormLayout()
+        self.task_mode = NoWheelComboBox()
+        self.task_mode.addItem("自动检测（循环）", False)
+        self.task_mode.addItem("指定信号（循环）", True)
+        mode_row.addRow("识别方式", self.task_mode)
+        layout.addLayout(mode_row)
+        self.recognition_bandwidth = RecognitionBandwidth(hardware=True)
         self.recognition_bandwidth.changed.connect(self.controller.set_recognition_filter)
-        self.recognition_bandwidth.rateMultiplierChanged.connect(self.controller.set_recognition_rate_multiplier)
-        panel.layout().insertWidget(0, self.recognition_bandwidth)
-        self.recognition_status = QtWidgets.QLabel('识别等待频谱及 FPGA IQ 数据')
+        layout.addWidget(self.recognition_bandwidth)
+        self.manual_targets = ManualTargetsEditor()
+        self.manual_targets.hide()
+        layout.addWidget(self.manual_targets)
+        self.task_mode.currentIndexChanged.connect(self._recognition_mode_changed)
+        self.fpga_dc_filter = QtWidgets.QCheckBox('抑制子通道直流尖峰')
+        self.fpga_dc_filter.setToolTip('细频谱出现周期性尖峰时，只修正各子通道的零频点。取消勾选可核对原始谱。')
+        self.fpga_dc_filter.toggled.connect(self.controller.set_fpga_narrow_dc_filter)
+        self.fpga_dc_filter.hide()
+        panel.layout().insertWidget(0, self.fpga_dc_filter)
+        self.recognition_status = QtWidgets.QLabel()
         self.recognition_status.setWordWrap(True)
-        panel.layout().insertWidget(1, self.recognition_status)
-        from fpga_closed_loop import EnergyDetector
-        self._recognition_detector = EnergyDetector()
+        self.recognition_status.hide()
+        layout.addWidget(self.recognition_status)
+        self.fpga_recognition_button = QtWidgets.QPushButton("启动实时识别")
+        self.fpga_recognition_button.clicked.connect(self._toggle_fpga_recognition)
+        self.fpga_recognition_button.setEnabled(False)
+        layout.addWidget(self.fpga_recognition_button)
+        layout.addStretch(1)
         return panel
+
+    def _sidebar_content(self, monitor, action_bar):
+        self.sidebar_tabs = QtWidgets.QTabWidget()
+        self.monitor_tab = super()._sidebar_content(monitor, action_bar)
+        self.monitor_tab.layout().setContentsMargins(0, 10, 0, 0)
+        self.sidebar_tabs.addTab(self.monitor_tab, "监视任务")
+        self.sidebar_tabs.addTab(self._scroll_panel(self.recognition_panel), "信号识别")
+        return self.sidebar_tabs
+
+    @QtCore.pyqtSlot(str)
+    def _set_recognition_status(self, message):
+        self.recognition_status.setText(message)
+        self.recognition_status.setVisible(bool(message))
+
+    def _recognition_mode_changed(self, _index):
+        manual = self.task_mode.currentData()
+        self.recognition_bandwidth.setVisible(not manual)
+        self.manual_targets.setVisible(manual)
+        self.fpga_recognition_button.setText("下发指定任务" if manual else "启动实时识别")
+
+    def _show_checkpoint(self, path, digest=""):
+        description = f"已加载：{Path(path).name} · SHA-256 {digest[:12]}…" if digest else (
+            f"已选择：{Path(path).name}" if path else "未选择模型")
+        self.model_status.setText(description)
+        self.model_status.setToolTip(f"{path}\nSHA-256: {digest}" if digest else str(path))
+
+    def _import_model(self):
+        from recognition_settings import remember_checkpoint
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "导入模型", self._checkpoint,
+                                                       "PyTorch 权重 (*.pth *.pt)")
+        if not path:
+            return
+        chosen = Path(path)
+        if not chosen.is_file() or chosen.suffix.lower() not in {".pt", ".pth"}:
+            QtWidgets.QMessageBox.warning(self, "无法导入", "请选择现有的 .pth 或 .pt 权重文件")
+            return
+        try:
+            remember_checkpoint(chosen)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "无法保存模型选择", str(exc))
+            return
+        self._checkpoint = str(chosen.resolve())
+        self._show_checkpoint(self._checkpoint)
 
     def _connect_signals(self):
         self.controller.spectrumReady.connect(self._on_spectrum)
+        self.controller.fpgaSpectrumReady.connect(self._on_fpga_spectrum)
+        self.controller.fpgaStreamChanged.connect(self._fpga_stream_changed)
         self.controller.connectedChanged.connect(self._connection_changed)
         self._last_ffm_update_ms = 0
+        self._last_fpga_trace = None
+        self._live_worker = None
+        self._live_busy = False
+        self._manual_run = False
+        self._receiver_snapshot_id = 0
+        self._fpga_regions = []
+        self.show_recognition.toggled.connect(self._show_recognition_regions)
+        self.spectrum.scene().sigMouseClicked.connect(self._spectrum_clicked)
         self._refresh_ms = 100
         self._spectrum_stitcher = SpectrumStitcher()
         self._apply_display_axes(self.get_config())
@@ -236,11 +353,251 @@ class FFMPage(_BasePage):
             editor.editingFinished.connect(self._update_level_scale)
         self.panel.dpx_refresh.editingFinished.connect(self._update_refresh)
 
-    def _connection_changed(self, _connected):
+    def _connection_changed(self, connected):
+        if self._live_worker is None:
+            self.fpga_recognition_button.setEnabled(connected and not self.controller.fpga_udp_active)
+            if not self.controller.fpga_udp_active:
+                self._set_recognition_status("")
         self.spectrum.clear_trace()
         self.waterfall.clear_history()
+        self._clear_fpga_candidates()
         self._spectrum_stitcher.configure(*self._configured_band)
         self._last_ffm_update_ms = 0
+
+    def _fpga_stream_changed(self, enabled):
+        self.spectrum.set_fpga_units(enabled)
+        self.spectrum.set_pixel_peak_trace(False)
+        self.panel.set_fpga_units(enabled)
+        self.show_recognition.setVisible(not enabled)
+        self.fpga_dc_filter.setVisible(enabled)
+        self.fpga_recognition_button.setVisible(not enabled)
+        self._clear_fpga_candidates()
+        self.fpga_table.setVisible(False)
+        if enabled:
+            self.controller.set_fpga_narrow_dc_filter(self.fpga_dc_filter.isChecked())
+        self._set_recognition_status('FPGA UDP 频谱仅用于查看' if enabled else '')
+        self._last_fpga_trace = None
+
+    def _toggle_fpga_recognition(self):
+        if self._live_worker is not None:
+            self._live_worker.cancelled.set()
+            self.fpga_recognition_button.setEnabled(False)
+            self._set_recognition_status("正在停止识别和 XDMA 采集…")
+            return
+        from .fpga_recognition import FPGARecognitionConfig
+
+        checkpoint = Path(self._checkpoint).expanduser()
+        if not checkpoint.is_file():
+            self._set_recognition_status("未找到模型，请先从「导入模型」选择权重文件。")
+            return
+
+        manual = None
+        if self.task_mode.currentData():
+            from fpga_closed_loop import TargetFilter
+            from .fpga_recognition import plan_live_batches
+            from .manual_targets import baseband_targets
+
+            try:
+                manual = self.manual_targets.values()
+                if self.controller.running and self.controller.current_mode == self.mode:
+                    center, span = self._configured_band
+                else:
+                    config = self.get_config()
+                    center, span = config.center_mhz * 1e6, config.span_khz * 1e3
+                candidates = baseband_targets(manual, center, span)
+                rows, _ = plan_live_batches(candidates, TargetFilter())
+                problems = [f"{center/1e6 + target.center_hz/1e6:g} MHz：{state}"
+                            for _, target, state in rows if state != "待下发"]
+                if problems:
+                    raise ValueError("\n".join(problems))
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(self, "指定信号无效", str(exc))
+                return
+
+        config = FPGARecognitionConfig(checkpoint.resolve(), manual_rf_targets=manual)
+        if not self.controller.running or self.controller.current_mode != self.mode:
+            self._on_start()
+        try:
+            worker = self.controller.create_fpga_recognition(config)
+        except (OSError, RuntimeError) as error:
+            QtWidgets.QMessageBox.warning(self, "无法启动", str(error))
+            return
+        self._live_worker = worker
+        self._live_busy = False
+        self._manual_run = manual is not None
+        for control in (self.task_mode, self.model_import, self.manual_targets):
+            control.setEnabled(False)
+        self._receiver_snapshot_id = 0
+        self._spectrum_stitcher.configure(*self._configured_band)
+        self._set_display_paused(False)
+        self.controller.freeze_receiver_spectrum(False)
+        if self._manual_run:
+            self._clear_fpga_candidates()
+            self._set_recognition_status("已锁定指定信号列表，准备循环下发…")
+            worker.submit(None, *self._configured_band, None)
+        else:
+            self._set_recognition_status("正在启动实时识别…")
+        self.btn_apply.setEnabled(False)
+        self.fpga_recognition_button.setText("停止实时识别")
+        self.fpga_table.show()
+        worker.ready.connect(self._on_fpga_recognition_ready)
+        worker.model_ready.connect(self._show_checkpoint)
+        worker.targets.connect(self._on_fpga_targets)
+        worker.row_changed.connect(self._on_fpga_row_changed)
+        worker.status.connect(self._set_recognition_status)
+        worker.round_done.connect(self._on_fpga_round_done)
+        worker.stopped.connect(self._on_fpga_recognition_stopped)
+        worker.stopped.connect(worker.deleteLater)
+        worker.thread.start()
+
+    @QtCore.pyqtSlot()
+    def _on_fpga_recognition_ready(self):
+        if self._live_worker is not None and not self._live_worker.cancelled.is_set():
+            self._set_recognition_status("识别已就绪，准备指定任务…" if self._manual_run else
+                                         "识别已就绪，检测冻结帧…" if self._live_busy else
+                                         "识别已就绪，等待接收机完整频谱帧")
+
+    @QtCore.pyqtSlot()
+    def _on_fpga_round_done(self):
+        if self._live_worker is None or self._live_worker.cancelled.is_set():
+            return
+        if self._manual_run:
+            return
+        self._live_busy = False
+        self._set_recognition_status("本帧识别已完成，等待下一帧")
+        self._spectrum_stitcher.configure(*self._configured_band)
+        self.controller.freeze_receiver_spectrum(False)
+
+    @QtCore.pyqtSlot(str)
+    def _on_fpga_recognition_stopped(self, error):
+        self._live_worker = None
+        self._live_busy = False
+        self._spectrum_stitcher.configure(*self._configured_band)
+        connected = self.controller.is_connected()
+        for control in (self.task_mode, self.model_import, self.manual_targets):
+            control.setEnabled(True)
+        self._recognition_mode_changed(self.task_mode.currentIndex())
+        self.fpga_recognition_button.setEnabled(connected and not self.controller.fpga_udp_active)
+        self.btn_apply.setEnabled(connected)
+        self._set_recognition_status(f"闭环停止：{error}" if error else "实时识别已停止")
+        self._manual_run = False
+
+    def _clear_fpga_candidates(self):
+        for region in self._fpga_regions:
+            self.spectrum.removeItem(region)
+        self._fpga_regions.clear()
+        self.fpga_table.setRowCount(0)
+
+    @QtCore.pyqtSlot(bool)
+    def _show_recognition_regions(self, visible):
+        for region in self._fpga_regions:
+            region.setVisible(visible)
+
+    def _spectrum_clicked(self, event):
+        if event.button() != QtCore.Qt.MouseButton.LeftButton or not self._fpga_regions:
+            return
+        view = self.spectrum.getViewBox()
+        position = event.scenePos()
+        if not view.sceneBoundingRect().contains(position):
+            return
+        frequency = view.mapSceneToView(position).x()
+        tolerance = abs(view.viewPixelSize()[0]) * 3
+        hits = []
+        for row, region in enumerate(self._fpga_regions):
+            lower, upper = region.getRegion()
+            distance = max(lower - frequency, frequency - upper, 0.0)
+            if distance <= tolerance:
+                # Prefer a direct hit and use the narrower band for overlaps.
+                hits.append((distance, upper - lower, abs(frequency - (lower + upper) / 2), row))
+        if not hits:
+            return
+        row = min(hits)[-1]
+        table = self.fpga_table
+        item = table.item(row, 0)
+        if item is None:
+            return
+        table.show()
+        sizes = self._ffm_vertical_splitter.sizes()
+        minimum = table.horizontalHeader().height() + table.verticalHeader().defaultSectionSize()
+        if sizes[-1] < minimum and sizes[0] > 2 * minimum:
+            added = min(max(140, sizes[0] // 4), sizes[0] // 2)
+            sizes[0] -= added
+            sizes[-1] += added
+            self._ffm_vertical_splitter.setSizes(sizes)
+        table.setCurrentCell(row, 0)
+        table.selectRow(row)
+        table.scrollToItem(item, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+
+    @QtCore.pyqtSlot(object)
+    def _on_fpga_targets(self, rows):
+        self._clear_fpga_candidates()
+        self.fpga_table.setRowCount(len(rows))
+        rf_center, _ = self._configured_band
+        for index, (identifier, target, state) in enumerate(rows):
+            center = rf_center + target.center_hz
+            width = target.bandwidth_hz / 2
+            color = QtGui.QColor(self.TARGET_COLORS[target.target_type])
+            color.setAlpha(40)
+            region = pg.LinearRegionItem((center-width, center+width), brush=pg.mkBrush(color),
+                                         pen=pg.mkPen(self.TARGET_COLORS[target.target_type]), movable=False)
+            region.setZValue(-5)
+            region.setVisible(self.show_recognition.isChecked())
+            self.spectrum.addItem(region, ignoreBounds=True)
+            self._fpga_regions.append(region)
+            values = (f"S{identifier:03d}", f"{center/1e6:.6f}", f"{target.bandwidth_hz/1e6:.6f}",
+                      "窄带" if target.target_type == "narrow" else "宽带", state)
+            for column, value in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(value)
+                if column == 3:
+                    item.setForeground(QtGui.QColor(self.TARGET_COLORS[target.target_type]))
+                self.fpga_table.setItem(index, column, item)
+
+    @QtCore.pyqtSlot(int, str)
+    def _on_fpga_row_changed(self, identifier, state):
+        item = self.fpga_table.item(identifier - 1, 4)
+        if item is not None:
+            item.setText(state)
+
+    @QtCore.pyqtSlot(object)
+    def _on_fpga_spectrum(self, frame):
+        if self._display_paused or self._live_busy:
+            return
+        if frame.kind == NB and frame.narrow_dc_filter != self.fpga_dc_filter.isChecked():
+            return  # Discard frames decoded before the checkbox changed.
+        rf_center_hz, span = self._configured_band
+        left, right = frame.frequencies_hz.searchsorted([-span / 2, span / 2])
+        levels = frame.levels_db[left:right]
+        trace = (frame.kind, frame.narrow_dc_filter)
+        if trace != self._last_fpga_trace:
+            self.spectrum.clear_trace()
+            self.waterfall.clear_history()
+            self._last_fpga_trace = trace
+            self._last_ffm_update_ms = 0
+        # FPGA bins are signed baseband Hz; the receiver setting locates
+        # baseband zero on the absolute RF axis for both spectrum types.
+        self.spectrum.set_pixel_peak_trace(frame.kind == NB)
+        rf_axis_hz = rf_center_hz + frame.frequencies_hz[left:right]
+        self.spectrum.update_spectrum(rf_axis_hz, levels, render=False)
+        now = QtCore.QDateTime.currentMSecsSinceEpoch()
+        if now - self._last_ffm_update_ms < self._refresh_ms:
+            return
+        self._last_ffm_update_ms = now
+        self.spectrum.render_trace()
+        if self.show_waterfall.isChecked():
+            self.waterfall.push_row(levels)
+        targets = [target for target in frame.targets if abs(target.center_hz) <= span / 2]
+        selected = sum(self.controller.recognition_filter.allows(target) for target in targets)
+        kind = "细频谱（64 路拼接）" if frame.kind == NB else "粗频谱"
+        dc_status = ""
+        if frame.narrow_dc_filter:
+            dc_status = f' · 修正 {frame.dc_spurs_removed} 个零频点'
+        elif frame.kind == NB:
+            dc_status = ' · 原始功率'
+        spacing = frame.frequencies_hz[1] - frame.frequencies_hz[0]
+        self._set_recognition_status(
+            f'FPGA UDP {kind} #{frame.message_id}\n'
+            f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}\n检测 {len(targets)} 路 · '
+            f'符合识别带宽 {selected} 路（仅供查看）')
 
     def _trace_mode_changed(self, mode):
         self.spectrum.set_trace_mode(mode)
@@ -280,6 +637,8 @@ class FFMPage(_BasePage):
 
     def _auto_adjust(self):
         self.spectrum.reset_view()
+        if self.spectrum.frequency_limits:
+            self.waterfall.setXRange(*self.spectrum.frequency_limits, padding=0)
         values = self.spectrum.values
         values = values[np.isfinite(values)]
         if values.size < 3:
@@ -304,13 +663,16 @@ class FFMPage(_BasePage):
         display_span = max(1.0, span)
         start, stop = center - display_span / 2, center + display_span / 2
         self.waterfall.set_freq_range(start, stop)
-        self.waterfall.setLimits(xMin=start, xMax=stop, minXRange=max(1, display_span / 16384), maxXRange=display_span)
-        self.spectrum.set_frequency_range(start, stop)
+        resolution = config.step_khz * 1e3
+        constrain_frequency_view(self.waterfall, start, stop, resolution)
+        self.spectrum.set_frequency_range(start, stop, resolution_hz=resolution)
         self._update_level_scale()
         self._configured_band = (center, span)
         self._spectrum_stitcher.configure(center, span)
 
     def _on_apply(self):
+        if self._live_worker is not None:
+            return False
         try:
             config = self.get_config()
         except ValueError as error:
@@ -319,6 +681,7 @@ class FFMPage(_BasePage):
         self._apply_display_axes(config)
         self.spectrum.clear_trace()
         self.waterfall.clear_history()
+        self._clear_fpga_candidates()
         self._spectrum_stitcher.configure(*self._configured_band)
         self._last_ffm_update_ms = 0
         self._refresh_ms = config.dpx_refresh_ms
@@ -327,38 +690,39 @@ class FFMPage(_BasePage):
 
     @QtCore.pyqtSlot(object)
     def _on_spectrum(self, data: SpectrumData):
-        if self.controller.current_mode != self.mode:
+        if self.controller.current_mode != self.mode or self.controller.fpga_udp_active:
             return
-        if self._display_paused:
+        if self._display_paused or self._live_busy:
             return
         complete = self._spectrum_stitcher.add(data)
         if complete is None:
             return
         # Process every completed frame so peaks/averages survive display throttling.
-        self.spectrum.update_spectrum(complete.freq_axis_hz, complete.levels_db, render=False)
+        axis = complete.freq_axis_hz
+        start_round = (self._live_worker is not None and not self._manual_run
+                       and not self._live_worker.cancelled.is_set())
+        if start_round:
+            self._live_busy = True
+            self.controller.freeze_receiver_spectrum(True)
+            self._clear_fpga_candidates()
+        self.spectrum.update_spectrum(axis, complete.levels_db, render=False)
         now = QtCore.QDateTime.currentMSecsSinceEpoch()
-        if now - self._last_ffm_update_ms < self._refresh_ms:
+        if not start_round and now - self._last_ffm_update_ms < self._refresh_ms:
             return
         self._last_ffm_update_ms = now
         self.spectrum.render_trace()
-        self.waterfall.push_row(complete.levels_db)
-        from recognition_schedule import target_batches
-        # Detect at baseband; absolute RF centres can exceed the FPGA signed range.
-        levels = np.asarray(complete.levels_db, dtype=np.float64)
-        if levels.size and np.all(np.isfinite(levels)):
-            power = 10 ** ((levels - levels.max()) / 10)
-            targets = self._recognition_detector.detect(
-                power, 0, complete.span_hz, 'narrow', len(power),
-                stream_id=('receiver', *self._configured_band))
-            from ddc_rates import prepare_targets
-            from fpga_closed_loop import SYSTEM_SAMPLE_RATE_HZ
-            targets, rejected = prepare_targets(targets, SYSTEM_SAMPLE_RATE_HZ,
-                                                self.controller.recognition_rate_multiplier)
-            batches = target_batches(targets, self.controller.recognition_filter)
-            self.controller.recognitionTargetsReady.emit(batches)
-            self.recognition_status.setText(
-                f'检测 {len(targets)} 路，范围内 {sum(map(len, batches))} 路 / {len(batches)} 批；'
-                '窄带128路 / 宽带2路。等待 FPGA 4 MiB IQ。')
+        if self.show_waterfall.isChecked():
+            self.waterfall.push_row(complete.levels_db)
+        if start_round:
+            from .fpga_recognition import ReceiverSpectrum
+
+            self._receiver_snapshot_id += 1
+            frame = ReceiverSpectrum(self._receiver_snapshot_id, complete.levels_db,
+                                     axis[0], (axis[-1] - axis[0]) / (len(axis) - 1),
+                                     self.recognition_bandwidth.narrow_peak_db,
+                                     self.recognition_bandwidth.center_ignore_hz)
+            self._set_recognition_status(f"接收机频谱 #{frame.message_id} 已冻结")
+            self._live_worker.submit(frame, *self._configured_band, self.controller.recognition_filter)
 
 
 # ============================================================

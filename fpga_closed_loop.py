@@ -35,7 +35,6 @@ SYNC_WORD = 0x1ACF_FC1D
 HEADER_BYTES = 32
 WIDE_NFFT, NARROW_NFFT = 8192, 16384
 NARROW_CHANNELS = 64
-NARROW_MAIN_CHANNELS = 32
 SYSTEM_SAMPLE_RATE_HZ = 409_600_000
 NARROW_CHANNEL_BANDWIDTH_HZ = 12_800_000
 NARROW_DISPLAY_POINTS_PER_CHANNEL = NARROW_NFFT // 2
@@ -169,75 +168,51 @@ def parse_narrow_packet(packet: bytes) -> tuple[dict[str, int], np.ndarray]:
 
 
 class NarrowSpectrumAssembler:
-    """Assemble the 64 ordered C2H1 packets into one circular 409.6 MHz view.
+    """Stitch one 64-channel snapshot in header-frequency order.
 
-    C2H1 arrival order is Main0..31 then Shift0..31.  It is not frequency
-    order.  Main and Shift are interleaved after their physical frequency is
-    folded into [-204.8 MHz, +204.8 MHz).  From every 16384-bin packet only the
-    centre 8192 bins are retained, giving exactly 409600000 / 781.25 Hz bins.
+    Retain the central 8192 bins of each 16384-bin raw FFT. Split the
+    -204.8 MHz channel at DC to cover both ends of the circular band.
     """
 
     def __init__(self) -> None:
-        self._expected_sequence = 0
-        self._channels: list[np.ndarray] = []
+        self._channels: dict[int, np.ndarray] = {}
 
     @staticmethod
-    def center_hz(sequence: int) -> float:
-        if not 0 <= sequence < NARROW_CHANNELS:
-            raise ValueError("narrow sequence must be 0..63")
-        if sequence < NARROW_MAIN_CHANNELS:
-            unfolded_hz = sequence * NARROW_CHANNEL_BANDWIDTH_HZ
-        else:
-            unfolded_hz = (
-                (sequence - NARROW_MAIN_CHANNELS) * NARROW_CHANNEL_BANDWIDTH_HZ
-                - NARROW_CHANNEL_BANDWIDTH_HZ / 2.0
-            )
-        return (
-            (unfolded_hz + SYSTEM_SAMPLE_RATE_HZ / 2.0) % SYSTEM_SAMPLE_RATE_HZ
-            - SYSTEM_SAMPLE_RATE_HZ / 2.0
-        )
-
-    @staticmethod
-    def _middle_bins(power: np.ndarray) -> np.ndarray:
-        start = (NARROW_NFFT - NARROW_DISPLAY_POINTS_PER_CHANNEL) // 2
-        return power[start:start + NARROW_DISPLAY_POINTS_PER_CHANNEL]
+    def _passband_bins(power: np.ndarray) -> np.ndarray:
+        half = NARROW_DISPLAY_POINTS_PER_CHANNEL // 2
+        # Equivalent to fftshift followed by cropping to [-3.2, +3.2) MHz.
+        return np.concatenate((power[-half:], power[:half]))
 
     def add(self, header: dict[str, int], power: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
         sequence = header["sequence"]
-        # Sequence 0 is the only reliable result boundary.  A restart or a
-        # missing packet discards the incomplete previous result.
+        # The sequence identifies the frame boundary, while the packet's
+        # signed centre identifies where the channel belongs on the axis.
         if sequence == 0:
-            self._channels = []
-            self._expected_sequence = 0
-        if sequence != self._expected_sequence:
-            self._channels = []
-            self._expected_sequence = 0
-            if sequence != 0:
-                return None
-        self._channels.append(self._middle_bins(power).copy())
-        self._expected_sequence += 1
-        if self._expected_sequence != NARROW_CHANNELS:
+            self._channels.clear()
+        if sequence != len(self._channels):
+            self._channels.clear()
+            return None
+        center = header["center_hz"]
+        half_span = SYSTEM_SAMPLE_RATE_HZ // 2
+        channel_spacing = SYSTEM_SAMPLE_RATE_HZ // NARROW_CHANNELS
+        if not -half_span <= center < half_span or (center + half_span) % channel_spacing:
+            self._channels.clear()
+            raise ValueError(f"细频谱第 {sequence} 路中心频率 {center} Hz 不在 6.4 MHz 网格上")
+        if center in self._channels:
+            self._channels.clear()
+            raise ValueError(f"细频谱中心频率 {center} Hz 重复")
+        self._channels[center] = self._passband_bins(power)
+        if len(self._channels) != NARROW_CHANNELS:
             return None
 
+        boundary = self._channels.pop(-half_span)
+        mid = NARROW_DISPLAY_POINTS_PER_CHANNEL // 2
+        middle = [segment for _, segment in sorted(self._channels.items())]
+        stitched = np.concatenate([boundary[mid:], *middle, boundary[:mid]])
+        self._channels.clear()
         bin_hz = NARROW_CHANNEL_BANDWIDTH_HZ / NARROW_NFFT
-        chunks: list[np.ndarray] = []
-        frequencies: list[np.ndarray] = []
-        for sequence, values in enumerate(self._channels):
-            center = self.center_hz(sequence)
-            first_hz = center - NARROW_CHANNEL_BANDWIDTH_HZ / 4.0
-            frequency = first_hz + np.arange(values.size, dtype=np.float64) * bin_hz
-            frequency = (
-                (frequency + SYSTEM_SAMPLE_RATE_HZ / 2.0) % SYSTEM_SAMPLE_RATE_HZ
-                - SYSTEM_SAMPLE_RATE_HZ / 2.0
-            )
-            chunks.append(values)
-            frequencies.append(frequency)
-        all_power = np.concatenate(chunks)
-        all_frequency = np.concatenate(frequencies)
-        order = np.argsort(all_frequency, kind="stable")
-        self._channels = []
-        self._expected_sequence = 0
-        return all_frequency[order], all_power[order]
+        axis = np.arange(stitched.size, dtype=np.float64) * bin_hz - half_span
+        return axis, stitched
 
 
 def parse_iq_packet(packet: bytes, target_type: str) -> IQPacket:
@@ -503,7 +478,10 @@ class EnergyDetector:
         start, last = max(groups, key=lambda item: item[1] - item[0])
         return float(np.percentile(db[start:last + 1], 20.0))
 
-    def detect(self, power: np.ndarray, center_hz: float, bandwidth_hz: float, target_type: str, max_targets: int, stream_id: object = None) -> list[Target]:
+    def detect(self, power: np.ndarray, center_hz: float, bandwidth_hz: float, target_type: str,
+               max_targets: int, stream_id: object = None, *,
+               narrow_peak_gate: tuple[int, float] | None = None) -> list[Target]:
+        """Optionally gate narrow candidates by (max bandwidth Hz, peak dB above local noise)."""
         values = power.astype(np.float64)
         if stream_id is not None:
             previous = self._smoothed.get(stream_id)
@@ -521,11 +499,11 @@ class EnergyDetector:
         levels_db = 10.0 * np.log10(np.maximum(values, np.finfo(np.float64).tiny))
         return self._detect_occupied_regions(values, levels_db, noise_floor_db,
                                              snr_db, center_hz, bandwidth_hz,
-                                             target_type, max_targets)
+                                             target_type, max_targets, narrow_peak_gate)
 
     def _detect_occupied_regions(self, values, levels_db, noise_floor_db,
                                  snr_db, center_hz, bandwidth_hz,
-                                 target_type, max_targets):
+                                 target_type, max_targets, narrow_peak_gate=None):
         """Measure occupied intervals independently of DDC capture margins.
 
         Resolve broadband plateaus before narrow peaks. A robust envelope keeps
@@ -547,8 +525,15 @@ class EnergyDetector:
         # Median in dB rejects isolated strong carriers instead of smearing
         # their linear power across a nearby weak plateau.
         window = min(101, max(3, int(round(100_000 / bin_hz)) | 1))
-        envelope = np.median(np.lib.stride_tricks.sliding_window_view(
-            np.pad(levels_db, window // 2, mode='edge'), window), axis=1)
+        windows = np.lib.stride_tricks.sliding_window_view(
+            np.pad(levels_db, window // 2, mode='edge'), window)
+        # NumPy copies a window block during median calculation. Bound that
+        # scratch space for a full 524288-bin FPGA snapshot.
+        block_rows = max(1, 2_000_000 // window)
+        envelope = np.empty_like(levels_db)
+        for start in range(0, len(envelope), block_rows):
+            stop = min(start + block_rows, len(envelope))
+            envelope[start:stop] = np.median(windows[start:stop], axis=1)
         broad = []
         for left, right in intervals(envelope >= noise_floor_db + snr_db):
             if (right-left+1)*bin_hz < self.wide_min_bandwidth_hz:
@@ -627,6 +612,12 @@ class EnergyDetector:
             # centre +/- bandwidth/2 exactly reproduce the measured interval.
             frequency = center_hz - bandwidth_hz/2 + (left+right)*bin_hz/2
             width = (right-left+1)*bin_hz
+            if narrow_peak_gate is not None:
+                max_narrow_hz, min_peak_db = narrow_peak_gate
+                if round(width) <= max_narrow_hz:
+                    peak_above_noise = (levels_db[left:right+1] - local_noise[left:right+1]).max()
+                    if peak_above_noise < min_peak_db:
+                        continue
             candidates.append((float(values[left:right+1].max()), frequency, width))
         candidates.sort(reverse=True, key=lambda item: item[0])
         targets = []

@@ -219,7 +219,7 @@ class SigRecGpuRecognizer:
         max_images_per_packet: int | None = 64,
     ) -> "SigRecGpuRecognizer":
         target = torch.device(device)
-        saved = torch.load(Path(checkpoint), map_location=target, weights_only=False)
+        saved = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
         saved, class_names = _checkpoint_model(saved, class_names)
         backbone = _detect_backbone(saved)
         model = _build_resnet(len(class_names), backbone)
