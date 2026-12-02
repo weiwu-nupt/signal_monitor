@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import struct
-from typing import Literal, Sequence
+from typing import Literal, Sequence, TYPE_CHECKING
 import math
 import threading
 from queue import Queue, Empty, Full
@@ -26,6 +26,9 @@ from recognition_results import (RecognitionResult, WindowPrediction,
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from v6_iq_recognizer import V6ClosedSetRecognizer
 
 
 DEFAULT_CLASS_NAMES = ("4G", "5G", "DVB", "GSM", "WiFi")
@@ -217,9 +220,14 @@ class SigRecGpuRecognizer:
         strict: bool = True,
         window_ms: float = 10.0,
         max_images_per_packet: int | None = 64,
-    ) -> "SigRecGpuRecognizer":
+        allow_v6: bool = False,
+    ) -> SigRecGpuRecognizer | V6ClosedSetRecognizer:
         target = torch.device(device)
         saved = torch.load(Path(checkpoint), map_location="cpu", weights_only=True)
+        if allow_v6 and isinstance(saved, dict) and saved.get("model_type") == "image_fs_fusion":
+            from v6_iq_recognizer import V6ClosedSetRecognizer
+
+            return V6ClosedSetRecognizer.from_saved(saved, device=target)
         saved, class_names = _checkpoint_model(saved, class_names)
         backbone = _detect_backbone(saved)
         model = _build_resnet(len(class_names), backbone)

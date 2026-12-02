@@ -64,7 +64,7 @@ def window_spans(sample_count, sample_rate_hz, window_ms=1.0, nfft=1024):
 
 
 def majority_result(windows, class_names, sample_count, sample_rate_hz,
-                    window_ms=1.0, nfft=1024):
+                    window_ms=1.0, nfft=1024, *, require_window_max=True):
     """Each image casts one vote. Ties use mean probabilities then class order."""
     windows, classes = tuple(windows), tuple(class_names)
     if not windows or not classes or len(set(classes)) != len(classes):
@@ -81,8 +81,9 @@ def majority_result(windows, class_names, sample_count, sample_rate_hz,
             raise ValueError('invalid window probabilities')
         if not math.isclose(sum(probs.values()), 1.0, abs_tol=1e-5):
             raise ValueError('window probabilities must sum to one')
-        winner = max(classes, key=lambda c: probs[c])
-        if winner != window.class_name or not math.isclose(window.confidence, probs[winner], abs_tol=1e-5):
+        winner = max(classes, key=lambda c: probs[c]) if require_window_max else window.class_name
+        if (winner not in probs or winner != window.class_name
+                or not math.isclose(window.confidence, probs[winner], abs_tol=1e-5)):
             raise ValueError('window label/confidence does not match its probabilities')
         votes[winner] += 1
         for c in classes:

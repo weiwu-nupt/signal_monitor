@@ -56,10 +56,11 @@ class WindowTests(unittest.TestCase):
     def test_default_config_and_units_preserved(self):
         self.assertEqual(asdict(self.page.get_config()), asdict(FFMConfig()))
         labels = [label.text() for label in self.window.findChildren(QtWidgets.QLabel)]
-        self.assertFalse(any("固定频点" in text or "FFM" in text or "dBm" in text for text in labels))
+        self.assertFalse(any("固定频点" in text or "FFM" in text for text in labels))
         self.assertFalse(any("清除保持" in b.text() for b in self.window.findChildren(QtWidgets.QAbstractButton)))
         self.assertEqual([self.page.trace_mode.itemText(i) for i in range(4)], list(TraceProcessor.MODES))
-        self.assertEqual(self.page.spectrum.getAxis("left").labelUnits, "dBµV")
+        self.assertEqual(self.page.spectrum.getAxis("left").labelUnits, "dBm")
+        self.assertEqual(self.page.spectrum.viewRange()[1], [-120, -20])
 
     def test_actions_are_in_sidebar_and_apply_starts(self):
         buttons = self.page.findChildren(QtWidgets.QPushButton)
@@ -96,11 +97,11 @@ class WindowTests(unittest.TestCase):
         self.page._set_display_paused(True)
         self.assertEqual(self.page.btn_pause.text(), "继续")
         self.page._on_spectrum(second)
-        np.testing.assert_allclose(self.page.spectrum.values, first.levels_db)
+        np.testing.assert_allclose(self.page.spectrum.values, first.levels_db - 107)
         self.page._set_display_paused(False)
         self.assertEqual(self.page.btn_pause.text(), "暂停")
         self.page._on_spectrum(second)
-        np.testing.assert_allclose(self.page.spectrum.values, second.levels_db)
+        np.testing.assert_allclose(self.page.spectrum.values, second.levels_db - 107)
 
     def test_waterfall_uses_full_width_and_same_frequency_axis(self):
         source = np.arange(6401, dtype=np.float32)
@@ -153,7 +154,8 @@ class WindowTests(unittest.TestCase):
             page._on_spectrum(second)
             self.assertEqual(len(jobs), 1)
             freeze.assert_called_once_with(True)
-            np.testing.assert_equal(page.spectrum.values, first.levels_db)
+            np.testing.assert_equal(page.spectrum.values, first.levels_db - 107)
+            np.testing.assert_equal(jobs[0][0].levels_db, first.levels_db)
             self.assertFalse(page.show_recognition.isChecked())
             self.assertTrue(all(not region.isVisible() for region in page._fpga_regions))
             page.show_recognition.setChecked(True)
@@ -178,7 +180,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(frame.narrow_peak_db, 11.5)
             self.assertEqual(frame.center_ignore_hz, 80_000)
             self.assertEqual(page.fpga_table.rowCount(), 0)
-            np.testing.assert_equal(page.spectrum.values, second.levels_db)
+            np.testing.assert_equal(page.spectrum.values, second.levels_db - 107)
 
     def test_recognition_marks_draw_when_enabled_before_detections_arrive(self):
         page = self.page
@@ -262,7 +264,7 @@ class WindowTests(unittest.TestCase):
                 page._on_spectrum(frame)
             self.assertEqual(jobs, [])
             self.assertFalse(page._live_busy)
-            np.testing.assert_equal(page.spectrum.values, [11, 21, 31])
+            np.testing.assert_equal(page.spectrum.values, [-96, -86, -76])
         finally:
             page._live_worker = None
             page._manual_run = False
@@ -335,13 +337,17 @@ class WindowTests(unittest.TestCase):
     def test_hover_uses_separate_frequency_and_level_labels(self):
         plot = self.page.spectrum
         frequencies = np.array([1.9e9, 2.0e9, 2.1e9])
-        plot.update_spectrum(frequencies, [-20, -10, -30])
-        point = plot.getViewBox().mapViewToScene(QtCore.QPointF(2.0e9, -10))
+        plot.update_spectrum(frequencies, [-80, -70, -90])
+        point = plot.getViewBox().mapViewToScene(QtCore.QPointF(2.0e9, -70))
         plot._mouse_moved((point,))
         self.assertTrue(plot.level_label.isVisible())
         self.assertTrue(plot.frequency_label.isVisible())
-        self.assertIn("dBµV", plot.level_label.toPlainText())
+        self.assertIn("dBm", plot.level_label.toPlainText())
         self.assertIn("GHz", plot.frequency_label.toPlainText())
+        plot.update_spectrum(frequencies, [-80, -50, -90], render=False)
+        self.assertIn("-70.00", plot.level_label.toPlainText())
+        plot.render_trace()
+        self.assertIn("-50.00", plot.level_label.toPlainText())
 
     def test_plain_editors_and_frequency_units(self):
         self.assertEqual(self.page.panel.findChildren(QtWidgets.QAbstractSpinBox), [])
@@ -368,10 +374,12 @@ class WindowTests(unittest.TestCase):
     def test_document_parameters_and_measurement_commands(self):
         panel = self.page.panel
         labels = [label.text() for label in panel.findChildren(QtWidgets.QLabel)]
-        self.assertIn("电平跨度（dB/格）", labels)
+        self.assertIn("参考电平 dBm", labels)
+        self.assertIn("标称间隔 dB", labels)
+        self.assertIn("间隔数量", labels)
         self.assertIn("XdB 带宽（dB）", labels)
-        self.assertFalse(any("间隔数量" in text or "标称间隔" in text for text in labels))
-        self.assertEqual(panel.display_scale()[2], 10)
+        self.assertEqual(panel.display_scale(), (-20, 10, 10))
+        self.assertIn("-120 ～ -20 dBm", panel.range_hint.text())
         self.assertEqual(panel.span.currentData(), 320_000.0)
         self.assertGreaterEqual(panel.bw.findData(120.0), 0)
         self.assertEqual(panel.bw.findData(100.0), -1)
@@ -458,11 +466,11 @@ class WindowTests(unittest.TestCase):
         self.page._last_ffm_update_ms = QtCore.QDateTime.currentMSecsSinceEpoch()
         for values in ([10, 20, 30], [50, 60, 70], [5, 6, 7]):
             self.page._on_spectrum(SpectrumData(2_000_000_000, 320_000_000, 0, 3, np.array(values)))
-        np.testing.assert_allclose(self.page.spectrum.display_values, [50, 60, 70])
+        np.testing.assert_allclose(self.page.spectrum.display_values, [-57, -47, -37])
         with patch.object(self.page.controller, "apply_mode"):
             self.assertTrue(self.page._on_apply())
         self.assertEqual(self.page.spectrum.values.size, 0)
-        self.assertTrue(np.all(self.page.waterfall._img == -80))
+        self.assertTrue(np.all(self.page.waterfall._img == -120))
         self.assertIsNotNone(self.page.waterfall._item.scene())
 
     def test_frequency_change_resets_hold(self):
@@ -487,18 +495,40 @@ class WindowTests(unittest.TestCase):
         np.testing.assert_allclose(y_after, y_before)
         self.app.processEvents()
         np.testing.assert_allclose(self.page.waterfall.viewRange()[0], x_after, atol=1)
+        self.assertFalse(self.page._auto_adjust())  # no displayed frame yet
+        np.testing.assert_allclose(plot.viewRange()[0], x_after, rtol=0, atol=.01)
         self.page.panel.lvspan.setValue(7)
+        self.page.panel.interval_count.setValue(5)
         spacing_before = self.page.panel.lvspan.value()
-        plot.update_spectrum(np.linspace(*x_before, 101), np.r_[np.full(100, 20), 60])
+        frequencies = np.linspace(*x_before, 101)
+        plot.update_spectrum(frequencies, np.r_[np.full(100, 20), 60])
+        plot.update_spectrum(frequencies, np.full(101, 200), render=False)
         self.page._auto_adjust()
-        np.testing.assert_allclose(plot.viewRange()[0], x_before)
-        self.assertGreater(plot.viewRange()[1][1], 60)
+        np.testing.assert_allclose(plot.viewRange()[0], x_after, rtol=0, atol=.01)
+        np.testing.assert_allclose(self.page.waterfall.viewRange()[0], x_after, rtol=0, atol=1)
+        self.assertEqual(plot.viewRange()[1], [30, 65])
+        self.assertEqual(self.page.waterfall._levels, (30, 65))
         self.assertEqual(self.page.panel.lvspan.value(), spacing_before)
+        self.assertEqual(self.page.panel.interval_count.value(), 5)
         self.assertEqual(self.page.panel.ref.value() % 5, 0)
         old_top = self.page.panel.ref.value()
         self.page._shift_reference(1)
         self.assertEqual(self.page.panel.ref.value(), old_top + self.page.panel.lvspan.value())
         self.assertEqual(plot.viewRange()[1][1], self.page.panel.ref.value())
+
+    def test_stream_units_keep_separate_references(self):
+        page = self.page
+        page.panel.ref.setValue(-40)
+        page._update_level_scale()
+        page._fpga_stream_changed(True)
+        self.assertEqual(page.spectrum.getAxis("left").labelUnits, "dB")
+        self.assertEqual(page.spectrum.viewRange()[1][-1], 120)
+        page.panel.ref.setValue(155)
+        page._fpga_stream_changed(False)
+        self.assertEqual(page.spectrum.getAxis("left").labelUnits, "dBm")
+        self.assertEqual(page.spectrum.viewRange()[1][-1], -40)
+        page._fpga_stream_changed(True)
+        self.assertEqual(page.spectrum.viewRange()[1][-1], 155)
 
     def test_invalid_input_does_not_start_receiver(self):
         self.page.panel.center.editor.clear()

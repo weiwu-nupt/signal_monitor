@@ -9,7 +9,8 @@ from PyQt6 import QtCore, QtWidgets
 
 from iq_file_source import spectrum_power
 from recognition_store import RecognitionStore
-from .ffm_spectrum import FFMSpectrumPlot
+from .ffm_spectrum import FFMSpectrumPlot, level_range_text, reference_level_for_frame
+from .inputs import NumberInput
 
 
 HISTORY_SELECT = """SELECT p.id, p.session_id, p.created_utc, p.signal_id,
@@ -60,14 +61,30 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.status.setWordWrap(True)
         header.addWidget(self.status, 1)
         self.auto_adjust_button = QtWidgets.QPushButton("自动调整")
-        self.auto_adjust_button.setToolTip("恢复整段 IQ 频率范围，按当前帧调整功率刻度")
+        self.auto_adjust_button.setToolTip("按当前帧调整参考电平；保持横向缩放、标称间隔和间隔数量")
         self.auto_adjust_button.clicked.connect(self.auto_adjust)
         header.addWidget(self.auto_adjust_button)
         layout.addLayout(header)
+        scale = QtWidgets.QHBoxLayout()
+        self.reference_level = NumberInput(-500, 100, -20, name="参考电平", decimals=0)
+        self.level_interval = NumberInput(1, 50, 10, name="标称间隔", decimals=0)
+        self.interval_count = NumberInput(5, 10, 10, name="间隔数量", decimals=0)
+        for label, editor in (("参考电平 dBFS/bin", self.reference_level),
+                              ("标称间隔 dB", self.level_interval), ("间隔数量", self.interval_count)):
+            scale.addWidget(QtWidgets.QLabel(label))
+            editor.setMaximumWidth(72)
+            editor.editingFinished.connect(self._apply_level_scale)
+            scale.addWidget(editor)
+        scale.addStretch()
+        layout.addLayout(scale)
+        self.level_range_hint = QtWidgets.QLabel()
+        self.level_range_hint.setObjectName("muted")
+        layout.addWidget(self.level_range_hint)
         self.plot = FFMSpectrumPlot()
         self.plot.setLabel('bottom', '频率', units='Hz')
         self.plot.set_level_unit('功率', 'dBFS/bin')
-        self.plot.setToolTip("滚轮横向缩放，左键拖动平移；使用自动调整恢复全频段和功率刻度。")
+        self.plot.setToolTip("滚轮横向缩放，左键拖动平移；双击恢复整段 IQ 的频率范围。")
+        self._apply_level_scale()
         self.curve = self.plot.curve
         self.curve.setDownsampling(ds=1, auto=False)
         self.curve.setClipToView(False)
@@ -191,18 +208,31 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
                                           resolution_hz=self.sample_rate / len(power))
             self.auto_adjust()
 
+    def _display_scale(self):
+        return self.reference_level.value(), self.level_interval.value(), self.interval_count.value()
+
+    def _apply_level_scale(self):
+        try:
+            reference, spacing, divisions = self._display_scale()
+        except ValueError as error:
+            self.level_range_hint.setText(str(error))
+            return False
+        self.plot.set_reference_scale(reference, spacing, divisions)
+        self.level_range_hint.setText(level_range_text(reference, spacing, divisions, "dBFS/bin"))
+        return True
+
     def auto_adjust(self):
-        if self.raw_iq is None:
-            return
-        self.plot.reset_view()
-        values = self.plot.values
-        values = values[np.isfinite(values)]
-        if values.size:
-            floor, peak = float(np.percentile(values, 5)), float(np.max(values))
-            margin = max(3., (peak-floor)*.08)
-            spacing = max(1., np.ceil((peak-floor+2*margin)/9))
-            reference = np.ceil((peak+margin) / spacing) * spacing
-            self.plot.set_reference_scale(reference, spacing)
+        try:
+            _reference, spacing, divisions = self._display_scale()
+        except ValueError as error:
+            self.level_range_hint.setText(str(error))
+            return False
+        reference = reference_level_for_frame(self.plot.rendered_levels, spacing, divisions)
+        if reference is None:
+            self.level_range_hint.setText("尚无可用于自动调整的频谱")
+            return False
+        self.reference_level.setValue(min(self.reference_level.maximum, max(self.reference_level.minimum, reference)))
+        return self._apply_level_scale()
 
     def _step_frame(self, step):
         if not self.frame_count:

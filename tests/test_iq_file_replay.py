@@ -111,7 +111,17 @@ class FileTests(unittest.TestCase):
                     self.assertGreaterEqual(start, lo-.01)
                     self.assertLessEqual(end, hi+.01)
                 self.assertLess(np.ptp(view.viewRange()[0]), hi-lo)
+                zoomed = view.viewRange()[0]
+                dialog.level_interval.setValue(8)
+                dialog.interval_count.setValue(6)
+                dialog.reference_level.setValue(-10)
+                dialog._apply_level_scale()
                 dialog.auto_adjust_button.click()
+                np.testing.assert_allclose(view.viewRange()[0], zoomed, rtol=0, atol=.01)
+                self.assertEqual(np.ptp(view.viewRange()[1]), 48)
+                self.assertNotEqual(dialog.reference_level.value(), -10)
+                self.assertIn("共 6 个标称间隔", dialog.level_range_hint.text())
+                plot.reset_view()
                 np.testing.assert_allclose(view.viewRange()[0], [lo, hi], rtol=0, atol=.01)
                 self.assertEqual(plot.getAxis("left").labelUnits, "dBFS/bin")
             finally:

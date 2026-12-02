@@ -57,6 +57,11 @@ class RxMode(Enum):
 FFM_SPANS_MHZ = (2, 5, 10, 20, 40, 80, 160, 320)
 
 
+RECEIVER_DBUV_TO_DBM_OFFSET = 107  # 50 Ω receiver; hardware data stays in dBµV.
+FFM_DEFAULT_REFERENCE_DBM = -20
+FFM_DEFAULT_LEVEL_INTERVAL = 10
+
+
 @dataclass
 class FFMConfig:
     # 射频控制参数
@@ -64,8 +69,8 @@ class FFMConfig:
     span_khz: float = 320000.0
     step_khz: float = 12.5
     bandwidth_khz: float = 500.0
-    ref_level_dbuv: float = 120.0
-    level_span_db: float = 20.0
+    ref_level_dbuv: float = FFM_DEFAULT_REFERENCE_DBM + RECEIVER_DBUV_TO_DBM_OFFSET
+    level_span_db: float = FFM_DEFAULT_LEVEL_INTERVAL
     xdb_band_db: float = 26.0
     beta_band_pct: float = 0.0
     demod: str = "FM"

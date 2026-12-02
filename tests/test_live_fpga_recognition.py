@@ -197,7 +197,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 np.testing.assert_equal(detected_power, np.ones(33))
                 self.assertEqual((detected_center, detected_span, kind, points), (5e6, 330e6, "narrow", 33))
                 self.assertEqual(detector.return_value.detect.call_args.kwargs,
-                                 {"narrow_peak_gate": (5_000_000, 10.0)})
+                                 {"narrow_peak_gate": (5_000_000, 10.0), "receiver_profile": True})
                 self.assertEqual(errors, [""])
                 self.assertEqual(order, ["collect", ("infer", 400_000), "collect",
                                          ("infer", 12_800_000), ("infer", 20_000_000), "done"] * 2)
@@ -294,6 +294,46 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                          [(-18_750_000, "narrow"), (-16_250_000, "narrow"), (-4_381_250, "wide")])
         self.assertEqual([(t.center_hz, t.bandwidth_hz, t.target_type) for t in high],
                          [(t.center_hz, t.bandwidth_hz, t.target_type) for t in low[1:]])
+
+    def test_receiver_groups_raised_multipeak_envelopes_but_keeps_noise_gaps(self):
+        from fpga_closed_loop import EnergyDetector
+
+        def detect(levels):
+            frame = ReceiverSpectrum(1, levels, 1.98e9, 12_500)
+            return classify_live_targets(
+                detect_receiver_spectrum(EnergyDetector(smoothing=0), frame, 2e9), 40e6)
+
+        groups = ((400, 407, 414, 421), (675, 684))
+        peaks_only = np.zeros(3201)
+        raised = peaks_only.copy()
+        for group in groups:
+            raised[group[0]:group[-1]+3] = 9
+            for index in group:
+                peaks_only[index:index+3] = raised[index:index+3] = 44
+        self.assertEqual(len(detect(peaks_only)), 6)
+        targets = detect(raised)
+        self.assertEqual([(t.center_hz, t.bandwidth_hz) for t in targets],
+                         [(-14_856_250, 300_000), (-11_493_750, 150_000)])
+        self.assertTrue(all(t.target_type == "narrow" for t in targets))
+
+        # A few high valley bins are not enough evidence to bridge a quiet gap.
+        sparse_valley = peaks_only.copy()
+        sparse_valley[678:680] = 9
+        self.assertEqual(len(detect(sparse_valley)), 6)
+
+    def test_receiver_uses_neighbouring_background_to_reject_weak_local_peaks(self):
+        from fpga_closed_loop import EnergyDetector
+
+        levels = np.zeros(3201)
+        levels[650:730] = np.tile([0., 0., 9., 9., 9.], 16)
+        levels[682:685] = 13.0  # +13 dB globally, but only +4 dB above nearby noise.
+        levels[704:707] = 25.0  # Genuine peak survives the local gate.
+        levels[1800:2440] = 7.0  # A weak 8 MHz platform is not subject to the narrow gate.
+        frame = ReceiverSpectrum(1, levels, 1.98e9, 12_500)
+        targets = classify_live_targets(
+            detect_receiver_spectrum(EnergyDetector(smoothing=0), frame, 2e9), 40e6)
+        self.assertEqual([(t.center_hz, t.bandwidth_hz, t.target_type) for t in targets],
+                         [(-11_181_250, 100_000, "narrow"), (6_493_750, 8_000_000, "wide")])
 
     def test_center_guard_suppresses_only_contained_narrow_targets(self):
         from fpga_closed_loop import EnergyDetector

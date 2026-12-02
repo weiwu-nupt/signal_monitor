@@ -94,7 +94,7 @@ class SpectrumData:
     span_hz: int
     attenuation: int
     count: int
-    levels_db: np.ndarray     # float32, 已 *0.1
+    levels_db: np.ndarray     # float32, decoded dBµV (wire value * 0.1)
     meta: Optional[Metadata] = None
     received_at: Optional[float] = None
 

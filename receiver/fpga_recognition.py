@@ -57,7 +57,8 @@ def detect_receiver_spectrum(detector, frame, rf_center_hz):
     # frequency axis includes both endpoints, so N * spacing is deliberate.
     baseband_center = (frame.first_bin_hz - rf_center_hz) + bandwidth / 2
     targets = detector.detect(power, baseband_center, bandwidth, "narrow", len(power),
-                              narrow_peak_gate=(hardware.NB_MAX_BW_HZ, frame.narrow_peak_db))
+                              narrow_peak_gate=(hardware.NB_MAX_BW_HZ, frame.narrow_peak_db),
+                              receiver_profile=True)
     if frame.center_ignore_hz <= 0:
         return targets
     # Exclude only narrow candidates fully contained in the DC guard. A
@@ -171,18 +172,26 @@ class FPGARecognitionWorker(QtCore.QObject):
             manual = getattr(self.config, "manual_rf_targets", None)
             task_mode = "manual" if manual is not None else "automatic"
             digest = model_digest(self.config.checkpoint)
-            recognizer = SigRecGpuRecognizer.from_checkpoint(self.config.checkpoint)
+            recognizer = SigRecGpuRecognizer.from_checkpoint(self.config.checkpoint, allow_v6=True)
             if self.cancelled.is_set():
                 return
             self.model_ready.emit(str(self.config.checkpoint), digest)
             store = RecognitionStore()
+            model_settings = {}
+            if getattr(recognizer, "preprocessing_id", None):
+                model_settings = dict(preprocessing_id=recognizer.preprocessing_id,
+                                      window_samples=recognizer.window_samples,
+                                      prediction_policy="map_top1",
+                                      raw_classes=list(recognizer.raw_class_names))
             session_id = store.start_session(
                 f"接收机 FFM / KU115 {self.stream.board[0]}:{self.stream.board[1]}",
                 self.config.checkpoint,
                 {"wide_threshold_hz": hardware.NB_MAX_BW_HZ,
                  "source_sample_rate_hz": SYSTEM_SAMPLE_RATE_HZ,
                  "classes": list(recognizer.class_names), "iq_source": "XDMA",
-                 "spectrum_source": "receiver_ffm", "task_mode": task_mode},
+                 "spectrum_source": "receiver_ffm", "task_mode": task_mode,
+                 "spectrum_detector": "adaptive_receiver_v2" if manual is None else None,
+                 **model_settings},
                 model_sha256=digest,
             )
             pipeline = PacketRecognitionPipeline(recognizer, store, session_id)
@@ -221,8 +230,9 @@ class FPGARecognitionWorker(QtCore.QObject):
                     for identifier, entry in lanes:
                         if self.cancelled.is_set():
                             raise InterruptedError()
-                        iq = torch.from_numpy(read_captured_iq(files[entry["c2h_channel"]])).to(recognizer.device)
-                        self.row_changed.emit(identifier, "IQ 已送入 GPU，模型识别中")
+                        host_iq = torch.from_numpy(read_captured_iq(files[entry["c2h_channel"]]))
+                        iq = host_iq.to(getattr(recognizer, "iq_device", recognizer.device))
+                        self.row_changed.emit(identifier, "IQ 已采集，模型识别中")
                         result, packet_id = pipeline.recognize_iq(
                             iq, entry["output_rate_hz"],
                             dict(signal_id=identifier, frame=round_number, batch=number,

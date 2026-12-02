@@ -480,8 +480,9 @@ class EnergyDetector:
 
     def detect(self, power: np.ndarray, center_hz: float, bandwidth_hz: float, target_type: str,
                max_targets: int, stream_id: object = None, *,
-               narrow_peak_gate: tuple[int, float] | None = None) -> list[Target]:
-        """Optionally gate narrow candidates by (max bandwidth Hz, peak dB above local noise)."""
+               narrow_peak_gate: tuple[int, float] | None = None,
+               receiver_profile: bool = False) -> list[Target]:
+        """Measure occupied regions, with optional stricter live-receiver rules."""
         values = power.astype(np.float64)
         if stream_id is not None:
             previous = self._smoothed.get(stream_id)
@@ -499,11 +500,46 @@ class EnergyDetector:
         levels_db = 10.0 * np.log10(np.maximum(values, np.finfo(np.float64).tiny))
         return self._detect_occupied_regions(values, levels_db, noise_floor_db,
                                              snr_db, center_hz, bandwidth_hz,
-                                             target_type, max_targets, narrow_peak_gate)
+                                             target_type, max_targets, narrow_peak_gate,
+                                             receiver_profile=receiver_profile)
+
+    @staticmethod
+    def _ordered_background(levels_db, usable, left, right, bin_hz):
+        """Estimate background from neighbouring bins outside the candidate and its guard."""
+        training = min(64, max(16, round(400_000 / bin_hz)))
+        guard = max(2, int(np.ceil(25_000 / bin_hz)))
+        low = max(0, left - guard)
+        high = min(len(levels_db), right + 1 + guard)
+        a = slice(max(0, low - training), low)
+        b = slice(high, high + training)
+        samples = np.concatenate((levels_db[a][usable[a]], levels_db[b][usable[b]]))
+        if len(samples) < 16:
+            return -np.inf  # Band edge or a nearby occupied channel: use the block estimate.
+        rank = (len(samples) - 1) // 2
+        return float(np.partition(samples, rank)[rank])
+
+    @staticmethod
+    def _group_receiver_components(components, levels_db, local_noise, bin_hz, narrow_max_hz, snr_db):
+        """Join closely spaced peaks only when most of the valley stays occupied."""
+        grouped = []
+        for left, right in components:
+            if grouped:
+                first, previous_right = grouped[-1]
+                valley = slice(previous_right+1, left)
+                gap = left-previous_right-1
+                if (0 < gap * bin_hz <= 500_000
+                        and round((right-first+1)*bin_hz) <= narrow_max_hz):
+                    occupied = levels_db[valley] >= local_noise[valley] + max(6.0, snr_db)
+                    if np.count_nonzero(occupied) >= .75 * gap:
+                        grouped[-1] = (first, right)
+                        continue
+            grouped.append((left, right))
+        return grouped
 
     def _detect_occupied_regions(self, values, levels_db, noise_floor_db,
                                  snr_db, center_hz, bandwidth_hz,
-                                 target_type, max_targets, narrow_peak_gate=None):
+                                 target_type, max_targets, narrow_peak_gate=None, *,
+                                 receiver_profile=False):
         """Measure occupied intervals independently of DDC capture margins.
 
         Resolve broadband plateaus before narrow peaks. A robust envelope keeps
@@ -567,11 +603,15 @@ class EnergyDetector:
             floors.append(float(np.percentile(levels_db[start:stop], 20)))
         local_noise = np.maximum(noise_floor_db, np.interp(np.arange(len(values)), anchors, floors))
         active = levels_db >= local_noise + snr_db
+        usable_training = np.ones(len(values), dtype=bool) if receiver_profile else None
         for left, right in merged:
             # Exclude transition skirts from becoming secondary detections.
             margin = max(1, window)
-            active[max(0, left-margin):min(len(active), right+margin+1)] = False
-        measured = list(merged)
+            occupied = slice(max(0, left-margin), right+margin+1)
+            active[occupied] = False
+            if usable_training is not None:
+                usable_training[occupied] = False
+        narrow_components = []
         for left, right in intervals(active, int(np.ceil(self.merge_gap_hz / bin_hz))):
             if right - left + 1 < self.min_bins:
                 continue
@@ -582,12 +622,16 @@ class EnergyDetector:
             for start, stop in intervals(local >= threshold,
                                          int(np.ceil(self.merge_gap_hz / bin_hz))):
                 if stop-start+1 >= self.min_bins:
-                    measured.append((left+start, left+stop))
+                    narrow_components.append((left+start, left+stop))
+        if receiver_profile and narrow_peak_gate is not None:
+            narrow_components = self._group_receiver_components(
+                narrow_components, levels_db, local_noise, bin_hz, narrow_peak_gate[0], snr_db)
+        measured = merged + narrow_components
         # A modulated emission can present several tall carriers with a raised
         # valley between them.  The narrow threshold deliberately resolves the
         # individual carriers, then this optional pass restores one occupied
         # signal only when the bridge itself is real energy (not quiet space).
-        if self.component_merge_gap_hz:
+        if self.component_merge_gap_hz and not receiver_profile:
             clustered = []
             bridge_level = noise_floor_db + max(6.0, snr_db)
             for left, right in sorted(measured):
@@ -615,7 +659,11 @@ class EnergyDetector:
             if narrow_peak_gate is not None:
                 max_narrow_hz, min_peak_db = narrow_peak_gate
                 if round(width) <= max_narrow_hz:
-                    peak_above_noise = (levels_db[left:right+1] - local_noise[left:right+1]).max()
+                    estimated_noise = local_noise[left:right+1]
+                    if receiver_profile:
+                        background = self._ordered_background(levels_db, usable_training, left, right, bin_hz)
+                        estimated_noise = np.maximum(estimated_noise, background)
+                    peak_above_noise = (levels_db[left:right+1] - estimated_noise).max()
                     if peak_above_noise < min_peak_db:
                         continue
             candidates.append((float(values[left:right+1].max()), frequency, width))

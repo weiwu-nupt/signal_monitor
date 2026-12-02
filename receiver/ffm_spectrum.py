@@ -1,9 +1,28 @@
 """FFM spectrum interaction adapted from signal_analyse."""
 from collections import deque
+from math import ceil
 import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import QRectF, Qt
+
+
+def reference_level_for_frame(values, spacing, divisions):
+    """Fit only the reference level, using the complete, unclipped frame."""
+    levels = np.asarray(values, dtype=np.float64)
+    levels = levels[np.isfinite(levels)]
+    if levels.size < 3:
+        return None
+    lower10, lower30 = np.percentile(levels, (10, 30))
+    noise = float(lower30 + .7 * (lower30 - lower10))
+    peak = float(levels.max())
+    headroom = max(5.0, (peak - noise) * .1)
+    target = max(noise + spacing * divisions * (2 / 3), peak + headroom)
+    return 5 * ceil(target / 5)
+
+
+def level_range_text(reference, spacing, divisions, unit):
+    return f"纵轴范围：{reference - spacing * divisions:g} ～ {reference:g} {unit}，共 {divisions} 个标称间隔"
 
 
 def constrain_frequency_view(plot, start, stop, resolution_hz=0):
@@ -141,6 +160,10 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.frequencies = np.empty(0)
         self.values = np.empty(0, dtype=np.float32)
         self.display_values = np.empty(0, dtype=np.float32)
+        self.rendered_levels = self.values
+        self._rendered_frequencies = self.frequencies
+        self._rendered_display = self.display_values
+        self._hover_position = None
         self.frequency_limits = None
         self._pixel_peak_trace = False
         self.setMenuEnabled(False)
@@ -182,7 +205,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.setToolTip("滚轮横向缩放，左键拖动平移；双击恢复频率范围。纵轴使用参考电平和电平跨度调整。")
 
     def set_fpga_units(self, enabled):
-        self.set_level_unit("FFT 功率" if enabled else "电平", "dB" if enabled else "dBµV")
+        self.set_level_unit("FFT 功率" if enabled else "电平", "dB" if enabled else "dBm")
 
     def set_level_unit(self, label, unit):
         self.level_unit = unit
@@ -208,6 +231,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
                             start + spacing * index, spacing, include_unit=False,
                             factor=axis._view_factor, unit=axis._view_unit))
                        for index in range(9)]])
+        self._refresh_hover()
 
     def set_frequency_range(self, start, stop, *, resolution_hz=0):
         constrain_frequency_view(self, start, stop, resolution_hz)
@@ -240,6 +264,9 @@ class FFMSpectrumPlot(pg.PlotWidget):
 
     def render_trace(self):
         frequencies, values = self.frequencies, self.display_values
+        self.rendered_levels = self.values
+        self._rendered_frequencies = frequencies
+        self._rendered_display = values
         if self._pixel_peak_trace and frequencies.size:
             view = self.getViewBox()
             left, right = frequencies.searchsorted(view.viewRange()[0])
@@ -250,6 +277,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
                 values = np.maximum.reduceat(values, edges[:-1])
                 frequencies = frequencies[(edges[:-1] + edges[1:] - 1) // 2]
         self.curve.setData(frequencies, values)
+        self._refresh_hover()
 
     def set_trace_mode(self, mode):
         if mode == self.processor.mode:
@@ -271,8 +299,8 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.frequencies = np.empty(0)
         self.values = np.empty(0, dtype=np.float32)
         self.display_values = np.empty(0, dtype=np.float32)
-        self.curve.setData([], [])
-        self._hide_hover()
+        self._hover_position = None
+        self.render_trace()
 
     def _hide_hover(self):
         for item in (self.hover_line, self.hover_dot,
@@ -280,16 +308,21 @@ class FFMSpectrumPlot(pg.PlotWidget):
             item.hide()
 
     def _mouse_moved(self, args):
-        position = args[0]
+        self._hover_position = args[0]
+        self._refresh_hover()
+
+    def _refresh_hover(self):
+        position = self._hover_position
         view = self.getViewBox()
-        if not view.sceneBoundingRect().contains(position) or self.frequencies.size == 0:
+        frequencies = self._rendered_frequencies
+        if position is None or not view.sceneBoundingRect().contains(position) or frequencies.size == 0:
             self._hide_hover()
             return
         point = view.mapSceneToView(position)
-        index = int(np.clip(np.searchsorted(self.frequencies, point.x()), 0, self.frequencies.size - 1))
-        if index and abs(self.frequencies[index-1] - point.x()) < abs(self.frequencies[index] - point.x()):
+        index = int(np.clip(np.searchsorted(frequencies, point.x()), 0, frequencies.size - 1))
+        if index and abs(frequencies[index-1] - point.x()) < abs(frequencies[index] - point.x()):
             index -= 1
-        frequency, level = self.frequencies[index], self.display_values[index]
+        frequency, level = frequencies[index], self._rendered_display[index]
         if not np.isfinite(level):
             self._hide_hover()
             return
@@ -307,6 +340,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
             item.show()
 
     def leaveEvent(self, event):
+        self._hover_position = None
         self._hide_hover()
         super().leaveEvent(event)
 

@@ -22,8 +22,8 @@ import math
 import numpy as np
 import pyqtgraph as pg
 
-from .controller import ReceiverController, RxMode
-from .ffm_spectrum import FFMSpectrumPlot, TraceProcessor, constrain_frequency_view
+from .controller import RECEIVER_DBUV_TO_DBM_OFFSET, ReceiverController, RxMode
+from .ffm_spectrum import FFMSpectrumPlot, TraceProcessor, constrain_frequency_view, reference_level_for_frame
 from .inputs import NumberInput, NoWheelComboBox
 from .kudp_protocol import NB
 from .theme import APP_STYLE
@@ -200,7 +200,7 @@ class FFMPage(_BasePage):
         self.show_waterfall = QtWidgets.QCheckBox("显示瀑布图")
         toolbar.addWidget(self.show_waterfall)
         self.auto_adjust = QtWidgets.QPushButton("自动调整")
-        self.auto_adjust.setToolTip("恢复完整频率范围，并按当前频谱自动设置电平刻度")
+        self.auto_adjust.setToolTip("按当前频谱调整参考电平；保持横向缩放、标称间隔和间隔数量")
         toolbar.addWidget(self.auto_adjust)
         for text, step in (("↑", 1), ("↓", -1)):
             button = QtWidgets.QToolButton()
@@ -349,7 +349,7 @@ class FFMPage(_BasePage):
         self._spectrum_stitcher = SpectrumStitcher()
         self._apply_display_axes(self.get_config())
         self.waterfall.clear_history()
-        for editor in (self.panel.ref, self.panel.lvspan):
+        for editor in (self.panel.ref, self.panel.lvspan, self.panel.interval_count):
             editor.editingFinished.connect(self._update_level_scale)
         self.panel.dpx_refresh.editingFinished.connect(self._update_refresh)
 
@@ -367,7 +367,11 @@ class FFMPage(_BasePage):
     def _fpga_stream_changed(self, enabled):
         self.spectrum.set_fpga_units(enabled)
         self.spectrum.set_pixel_peak_trace(False)
+        self.spectrum.clear_trace()
         self.panel.set_fpga_units(enabled)
+        self._update_level_scale()
+        self.waterfall.clear_history()
+        self._last_ffm_update_ms = 0
         self.show_recognition.setVisible(not enabled)
         self.fpga_dc_filter.setVisible(enabled)
         self.fpga_recognition_button.setVisible(not enabled)
@@ -636,25 +640,19 @@ class FFMPage(_BasePage):
             QtWidgets.QMessageBox.warning(self, "参数无效", str(error))
 
     def _auto_adjust(self):
-        self.spectrum.reset_view()
-        if self.spectrum.frequency_limits:
-            self.waterfall.setXRange(*self.spectrum.frequency_limits, padding=0)
-        values = self.spectrum.values
-        values = values[np.isfinite(values)]
-        if values.size < 3:
-            self._update_level_scale()
-            return
-        lower10, lower30 = np.percentile(values, (10, 30))
-        noise = float(lower30 + .7 * (lower30 - lower10))
-        peak = float(np.max(values))
-        _current_reference, spacing, _divisions = self.panel.display_scale()
-        headroom = max(5.0, (peak - noise) * .1)
-        target = max(noise + 6 * spacing, peak + headroom)
+        try:
+            _reference, spacing, divisions = self.panel.display_scale()
+        except ValueError as error:
+            self.controller.statusMessage.emit(str(error))
+            return False
+        reference = reference_level_for_frame(self.spectrum.rendered_levels, spacing, divisions)
+        if reference is None:
+            self.controller.statusMessage.emit("尚未收到可用于自动调整的完整频谱")
+            return False
         lower = math.ceil(self.panel.ref.minimum / 5) * 5
         upper = math.floor(self.panel.ref.maximum / 5) * 5
-        reference = min(upper, max(lower, math.ceil(target / 5) * 5))
-        self.panel.ref.setValue(reference)
-        self._update_level_scale()
+        self.panel.ref.setValue(min(upper, max(lower, reference)))
+        return self._update_level_scale()
 
     def _apply_display_axes(self, config):
         center = config.center_mhz * 1e6
@@ -705,14 +703,15 @@ class FFMPage(_BasePage):
             self._live_busy = True
             self.controller.freeze_receiver_spectrum(True)
             self._clear_fpga_candidates()
-        self.spectrum.update_spectrum(axis, complete.levels_db, render=False)
+        display_levels = complete.levels_db - RECEIVER_DBUV_TO_DBM_OFFSET
+        self.spectrum.update_spectrum(axis, display_levels, render=False)
         now = QtCore.QDateTime.currentMSecsSinceEpoch()
         if not start_round and now - self._last_ffm_update_ms < self._refresh_ms:
             return
         self._last_ffm_update_ms = now
         self.spectrum.render_trace()
         if self.show_waterfall.isChecked():
-            self.waterfall.push_row(complete.levels_db)
+            self.waterfall.push_row(display_levels)
         if start_round:
             from .fpga_recognition import ReceiverSpectrum
 

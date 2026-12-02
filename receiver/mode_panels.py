@@ -13,8 +13,10 @@ from typing import List
 from PyQt6 import QtCore, QtWidgets
 
 from .inputs import FrequencyInput, NumberInput, NoWheelComboBox
+from .ffm_spectrum import level_range_text
 
 from .controller import (
+    FFM_DEFAULT_LEVEL_INTERVAL, FFM_DEFAULT_REFERENCE_DBM, RECEIVER_DBUV_TO_DBM_OFFSET,
     FFMConfig, FFM_SPANS_MHZ, PScanConfig, FScanConfig,
     MScanConfig, MScanChannel, DDCConfig, DDCChannel,
 )
@@ -124,16 +126,19 @@ class FFMPanel(QtWidgets.QWidget):
                           320000.0)
         self.step = combo(frequency, "频谱步进", [(f"{x} kHz", float(x)) for x in FFM_STEPS_KHZ], 12.5)
 
-        self.ref = number(level, "参考电平（dBµV）", -256, 256, 120, 1)
+        offset = RECEIVER_DBUV_TO_DBM_OFFSET
+        self.ref = number(level, "参考电平 dBm", -256 - offset, 256 - offset, FFM_DEFAULT_REFERENCE_DBM, 0)
         self._ref_caption = self.ref.parentWidget().layout().itemAt(0).widget()
-        self._level_unit = "dBµV"
-        self.lvspan = number(level, "电平跨度（dB/格）", 1, 50, 20, 0)
+        self._level_unit = "dBm"
+        self._references = {"dBm": FFM_DEFAULT_REFERENCE_DBM, "dB": 120}
+        self.lvspan = number(level, "标称间隔 dB", 1, 50, FFM_DEFAULT_LEVEL_INTERVAL, 0)
+        self.interval_count = number(level, "间隔数量", 5, 10, 10, 0)
         self.range_hint = QtWidgets.QLabel()
         self.range_hint.setObjectName("muted")
         self.range_hint.setWordWrap(True)
         pages[level].addWidget(self.range_hint)
-        self.xdb_band = number(level, "XdB 带宽（dB）", 0, 100, 26, 1)
-        self.beta_band = number(level, "β% 带宽（%）", 0, 99.9, 0, 2)
+        self.xdb_band = number(advanced, "XdB 带宽（dB）", 0, 100, 26, 1)
+        self.beta_band = number(advanced, "β% 带宽（%）", 0, 99.9, 0, 2)
 
         demods = ["同相正交（IQ）", "调幅（AM）", "调频（FM）", "连续波（CW）", "下边带", "上边带",
                   "脉冲", "调相（PM）", "数字移动无线电（DMR）", "数字专用移动无线电（DPMR）"]
@@ -158,37 +163,50 @@ class FFMPanel(QtWidgets.QWidget):
         self.step.setToolTip("中心频率输入框上下方向键的调谐步进")
         self.dpx_refresh.setToolTip("当前用于频谱和瀑布图的显示刷新间隔；荧光谱尚未接入")
         self.beta_band.setToolTip("β% 带宽，默认 0")
-        for editor in (self.ref, self.lvspan):
+        for editor in (self.ref, self.lvspan, self.interval_count):
             editor.textChanged.connect(self._update_range_hint)
         self._update_range_hint()
 
     def set_fpga_units(self, enabled):
-        self._level_unit = "dB" if enabled else "dBµV"
-        self._ref_caption.setText(f"参考电平（{self._level_unit}）")
+        unit = "dB" if enabled else "dBm"
+        if unit == self._level_unit:
+            return
+        try:
+            self._references[self._level_unit] = self.ref.value()
+        except ValueError:
+            pass
+        offset = 0 if enabled else RECEIVER_DBUV_TO_DBM_OFFSET
+        self.ref.minimum, self.ref.maximum = -256 - offset, 256 - offset
+        self.ref.validator().setRange(self.ref.minimum, self.ref.maximum, 0)
+        self._level_unit = unit
+        self._ref_caption.setText(f"参考电平 {unit}")
+        self.ref.setValue(self._references[unit])
         self._update_range_hint()
 
     def _update_range_hint(self):
         try:
             top, spacing, count = self.display_scale()
-            self.range_hint.setText(f"显示范围：{top - spacing * count:g} ～ {top:g} {self._level_unit}")
+            self.range_hint.setText(level_range_text(top, spacing, count, self._level_unit))
         except ValueError:
             self.range_hint.setText("请输入有效的电平参数")
 
     def display_scale(self):
-        return self.ref.value(), self.lvspan.value(), 10
+        return self.ref.value(), self.lvspan.value(), self.interval_count.value()
 
     def _toggle_att(self, auto):
         self.ifatt.setEnabled(not auto)
         self.rfatt.setEnabled(not auto)
 
     def get_config(self) -> FFMConfig:
+        reference, interval, _count = self.display_scale()
+        reference_dbm = reference if self._level_unit == "dBm" else self._references["dBm"]
         config = FFMConfig(
             center_mhz=self.center.value_hz() / 1e6,
             span_khz=self.span.currentData(),
             step_khz=self.step.currentData(),
             bandwidth_khz=self.bw.currentData(),
-            ref_level_dbuv=self.ref.value(),
-            level_span_db=self.lvspan.value(),
+            ref_level_dbuv=reference_dbm + RECEIVER_DBUV_TO_DBM_OFFSET,
+            level_span_db=interval,
             xdb_band_db=self.xdb_band.value(),
             beta_band_pct=self.beta_band.value(),
             demod=self.demod.currentData(),
