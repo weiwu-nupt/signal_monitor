@@ -1,7 +1,10 @@
-"""Read-only view of persisted packet classifications and individual votes."""
+"""Query, replay and export persisted recognition data."""
+from contextlib import closing
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 import json
+import wave
 
 import numpy as np
 import pyqtgraph as pg
@@ -20,20 +23,91 @@ HISTORY_SELECT = """SELECT p.id, p.session_id, p.created_utc, p.signal_id,
     FROM packets p JOIN sessions s ON s.id=p.session_id"""
 
 
-def query_history(store, *, start=None, end=None, low_hz=None, high_hz=None, limit=200, offset=0):
-    """List metadata only; never read the compressed IQ blob in a search."""
+def _history_filters(start, end, low_hz, high_hz, before_id=None):
     clauses, values = [], []
     for expression, value in (
         ("p.created_utc >= ?", start), ("p.created_utc <= ?", end),
         ("p.center_hz + p.bandwidth_hz / 2.0 >= ?", low_hz),
         ("p.center_hz - p.bandwidth_hz / 2.0 <= ?", high_hz),
+        ("p.id < ?", before_id),
     ):
         if value is not None:
             clauses.append(expression)
             values.append(value)
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), values
+
+
+def query_history(store, *, start=None, end=None, low_hz=None, high_hz=None, limit=200, offset=0):
+    """List detailed metadata for the legacy (test) records dialog."""
+    where, values = _history_filters(start, end, low_hz, high_hz)
     return store.query(HISTORY_SELECT + where + " ORDER BY p.id DESC LIMIT ? OFFSET ?",
                        (*values, limit, offset))
+
+
+def query_history_page(store, *, start=None, end=None, low_hz=None, high_hz=None,
+                       before_id=None, limit=151):
+    """Read only display columns and join model information after page selection."""
+    where, values = _history_filters(start, end, low_hz, high_hz, before_id)
+    return store.query(f"""SELECT page.*, s.model_path, s.model_sha256,
+            s.settings_json ->> 'task_mode' AS task_mode
+        FROM (
+            SELECT p.id, p.session_id, p.created_utc, p.center_hz, p.bandwidth_hz,
+                   p.class_name, p.confidence
+            FROM packets p{where}
+            ORDER BY p.id DESC LIMIT ?
+        ) page JOIN sessions s ON s.id=page.session_id
+        ORDER BY page.id DESC""", (*values, limit))
+
+
+def export_iq_wav(path, iq, rate):
+    """Atomically save an unchanged SC16 IQ packet as stereo PCM WAVE."""
+    iq = np.asarray(iq)
+    if (iq.ndim != 2 or iq.shape[1] != 2 or len(iq) == 0
+            or iq.dtype.kind != "i" or iq.dtype.itemsize != 2 or rate <= 0):
+        raise ValueError("IQ 数据必须是非空的双通道 int16，并带有采样率")
+    with BytesIO() as data:
+        with wave.open(data, "wb") as wav:
+            wav.setparams((2, 2, int(rate), 0, "NONE", "not compressed"))
+            wav.writeframes(np.ascontiguousarray(iq, dtype="<i2").tobytes())
+        payload = data.getvalue()
+    file = QtCore.QSaveFile(str(path))
+    if not file.open(QtCore.QIODeviceBase.OpenModeFlag.WriteOnly):
+        raise OSError(file.errorString())
+    if file.write(payload) != len(payload):
+        file.cancelWriting()
+        raise OSError(file.errorString())
+    if not file.commit():
+        raise OSError(file.errorString())
+
+
+class _HistoryJobSignals(QtCore.QObject):
+    finished = QtCore.pyqtSignal(int, str, object, str)
+
+
+class _HistoryJob(QtCore.QRunnable):
+    def __init__(self, generation, operation, run):
+        super().__init__()
+        self.generation, self.operation, self.run_job = generation, operation, run
+        self.signals = _HistoryJobSignals()
+
+    def run(self):
+        try:
+            self.signals.finished.emit(self.generation, self.operation, self.run_job(), "")
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            self.signals.finished.emit(self.generation, self.operation, None, message)
+
+
+def _history_read(path, operation, *args, **kwargs):
+    # Connections belong to their worker; never open or share one in the UI thread.
+    with closing(RecognitionStore(path, read_only=True)) as store:
+        return operation(store, *args, **kwargs)
+
+
+def _download_record(path, record_id, destination, cached):
+    iq, rate = cached if cached is not None else _history_read(path, RecognitionStore.load_iq, record_id)
+    export_iq_wav(destination, iq, rate)
+    return destination, len(iq)
 
 
 def record_datetime(value):
@@ -158,32 +232,32 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
 
     def load_spectrum(self):
         try:
-            self._stop_playback()
-            self.raw_iq, self.sample_rate = self.store.load_iq(self.record['id'])
-            self.frame_samples = max(1, round(self.sample_rate*.01))
-            self.frame_count = int(np.ceil(len(self.raw_iq) / self.frame_samples))
-            self.frame_slider.blockSignals(True)
-            self.frame_slider.setRange(0, max(0, self.frame_count-1))
-            self.frame_slider.setValue(0)
-            self.frame_slider.blockSignals(False)
-            half = self.record['bandwidth_hz']/2
-            self.band.setRegion((self.record['center_hz']-half, self.record['center_hz']+half))
-            self.band.show()
-            self._show_frame(0, reset_range=True)
-            for control in (self.previous_button, self.next_button, self.play_button,
-                            self.frame_slider, self.auto_adjust_button):
-                control.setEnabled(True)
+            iq, rate = self.store.load_iq(self.record['id'])
+            self.show_iq(self.record, iq, rate)
         except Exception as exc:
-            self.clear_record() if self.record is None else self._stop_playback()
+            record = self.record
+            self.clear_record()
+            self.record = record
             self.status.setText(f'无法回放该记录的频谱：{exc}')
-            self.plot.clear_trace()
-            self.band.hide()
-            self.raw_iq = None
-            self.frame_count = 0
-            self.frame_label.setText("未加载")
-            for control in (self.previous_button, self.next_button, self.play_button,
-                            self.frame_slider, self.auto_adjust_button):
-                control.setEnabled(False)
+
+    def show_iq(self, record, iq, rate):
+        if rate <= 0 or iq.ndim != 2 or iq.shape[1] != 2 or not len(iq):
+            raise ValueError("该记录没有有效 IQ")
+        self.clear_record()
+        self.record, self.raw_iq, self.sample_rate = record, iq, rate
+        self.frame_samples = max(1, round(rate*.01))
+        self.frame_count = (len(iq)+self.frame_samples-1)//self.frame_samples
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setRange(0, self.frame_count-1)
+        self.frame_slider.setValue(0)
+        self.frame_slider.blockSignals(False)
+        half = record['bandwidth_hz']/2
+        self.band.setRegion((record['center_hz']-half, record['center_hz']+half))
+        self.band.show()
+        self._show_frame(0, reset_range=True)
+        for control in (self.previous_button, self.next_button, self.play_button,
+                        self.frame_slider, self.auto_adjust_button):
+            control.setEnabled(True)
 
     def _show_frame(self, index, reset_range=False):
         if self.raw_iq is None or not self.frame_count:
@@ -311,7 +385,7 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
                     item = QtWidgets.QTableWidgetItem(value)
                     item.setToolTip(value)
                     self.table.setItem(index, column, item)
-            self.status.setText(f'最近 {len(records)} 条记录（每个4 MiB包一条，最新在前）')
+            self.status.setText(f'最近 {len(records)} 条记录（每个4 MiB包一条）')
         except Exception as exc:
             self.status.setText(f'读取记录失败：{exc}')
 
@@ -353,7 +427,7 @@ class RecognitionHistoryDialog(QtWidgets.QDialog):
 
 
 class RecognitionHistoryPage(QtWidgets.QWidget):
-    """Standalone database search with a spectrum player beside the results."""
+    """Data playback page with background history queries and IQ export."""
 
     PAGE_SIZE = 150
     return_to_monitor = QtCore.pyqtSignal()
@@ -363,10 +437,13 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
         from .inputs import FrequencyInput
 
         self.path = path
-        self.store = None
         self.records = []
         self.page = 0
         self.filters = {}
+        self.loaded = False
+        self._page_starts = [None]
+        self._generation = 0
+        self._working = False
         root = QtWidgets.QVBoxLayout(self)
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         root.addWidget(split)
@@ -389,11 +466,17 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
             widget.setPlaceholderText("留空不限")
             form.addRow(label, widget)
         left.addLayout(form)
-        query_button = QtWidgets.QPushButton("查询历史")
-        query_button.setObjectName("primary")
-        query_button.clicked.connect(self.refresh)
-        left.addWidget(query_button)
-        self.status = QtWidgets.QLabel("选择查询条件后读取 PostgreSQL 记录")
+        self.query_button = QtWidgets.QPushButton("查询历史")
+        self.query_button.setObjectName("primary")
+        self.query_button.clicked.connect(self.refresh)
+        left.addWidget(self.query_button)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("历史查询与 IQ 读取进度")
+        self.progress.hide()
+        left.addWidget(self.progress)
+        self.status = QtWidgets.QLabel("选择查询条件后读取历史记录")
         self.status.setWordWrap(True)
         self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         left.addWidget(self.status)
@@ -418,6 +501,11 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
             button.setEnabled(False)
             row.addWidget(button)
         left.addLayout(row)
+        self.download_button = QtWidgets.QPushButton("下载选中 IQ…")
+        self.download_button.setToolTip("将整条记录保存为双通道 int16 WAV，保留采样率，不重新采样")
+        self.download_button.setEnabled(False)
+        self.download_button.clicked.connect(self.download_selected)
+        left.addWidget(self.download_button)
         self.model = QtWidgets.QLabel("选择记录查看模型来源")
         self.model.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.model.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -432,6 +520,8 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
         split.setStretchFactor(1, 1)
 
     def refresh(self):
+        if self._working:
+            return
         try:
             start, end = (datetime.fromtimestamp(widget.dateTime().toSecsSinceEpoch(), tz=timezone.utc)
                           for widget in (self.start, self.end))
@@ -441,41 +531,88 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
         except ValueError as error:
             self.status.setText(str(error))
             return
-        self.filters = dict(start=start.isoformat(), end=end.isoformat(), low_hz=low, high_hz=high)
-        self._load_page(0)
+        filters = dict(start=start.isoformat(), end=end.isoformat(), low_hz=low, high_hz=high)
+        self._load_page(0, filters=filters, starts=[None])
 
-    def _load_page(self, page):
-        if page < 0:
+    def _load_page(self, page, *, filters=None, starts=None):
+        filters = self.filters if filters is None else filters
+        starts = self._page_starts if starts is None else starts
+        if self._working or not 0 <= page < len(starts):
             return
-        try:
-            if self.store is None:
-                self.store = RecognitionStore(self.path, read_only=True)
-            records = query_history(self.store, **self.filters, limit=self.PAGE_SIZE + 1,
-                                    offset=page * self.PAGE_SIZE)
-        except Exception as error:
-            self.status.setText(f"读取记录失败：{error}")
-            self.shutdown()
-            return
-        self.page = page
-        self.table.clearSelection()
-        self.records = records[:self.PAGE_SIZE]
-        self.table.setRowCount(len(self.records))
-        self.replay.clear_record()
-        for row, record in enumerate(self.records):
-            settings = record["settings_json"]
-            if isinstance(settings, str):
-                settings = json.loads(settings)
-            mode = {"manual": "指定", "automatic": "自动"}.get((settings or {}).get("task_mode"), "—")
-            values = (str(record["id"]), record_datetime(record["created_utc"]),
-                      f'{record["center_hz"]/1e6:.6f}', f'{record["bandwidth_hz"]/1e6:.6f}',
-                      str(record["class_name"]), f'{record["confidence"]:.1%}', mode)
-            for column, value in enumerate(values):
-                self.table.setItem(row, column, QtWidgets.QTableWidgetItem(value))
-        self.table.setCurrentCell(-1, -1)
+        path, size = self.path, self.PAGE_SIZE
+
+        def read_page():
+            records = _history_read(path, query_history_page, **filters, before_id=starts[page], limit=size+1)
+            return page, filters, starts, records
+
+        self._start_job("query", f"正在查询历史 · 第 {page + 1} 页…", read_page)
+
+    def _start_job(self, operation, message, run):
+        self._generation += 1
+        job = _HistoryJob(self._generation, operation, run)
+        job.signals.finished.connect(self._finish_job, QtCore.Qt.ConnectionType.QueuedConnection)
+        self.status.setText(message)
+        self._set_working(True)
+        QtCore.QThreadPool.globalInstance().start(job)
+
+    def _set_working(self, working):
+        self._working = working
+        self.progress.setVisible(working)
+        self.table.setEnabled(not working)
+        self.query_button.setEnabled(not working)
+        self.previous_page.setEnabled(not working and self.page > 0)
+        self.next_page.setEnabled(not working and self.page + 1 < len(self._page_starts))
         self._select_record()
-        self.previous_page.setEnabled(page > 0)
-        self.next_page.setEnabled(len(records) > self.PAGE_SIZE)
-        self.status.setText(f"第 {page + 1} 页 · 本页 {len(self.records)} 条（最新在前）")
+
+    @QtCore.pyqtSlot(int, str, object, str)
+    def _finish_job(self, generation, operation, result, error):
+        if generation != self._generation:
+            return
+        action = {"query": "查询历史", "replay": "读取 IQ", "download": "下载 IQ"}[operation]
+        try:
+            if error:
+                self.status.setText(f"{action}失败：{error}")
+            elif operation == "query":
+                self._show_page(*result)
+            elif operation == "replay":
+                record, iq, rate = result
+                self.replay.show_iq(record, iq, rate)
+                self.status.setText(f"已读取记录 {record['id']} · {len(iq):,} 个复数 IQ 点")
+            else:
+                destination, count = result
+                self.status.setText(f"已保存 {count:,} 个复数 IQ 点：{destination}")
+        except Exception as exc:
+            self.status.setText(f"{action}失败：{exc}")
+        finally:
+            self._set_working(False)
+
+    def _show_page(self, page, filters, starts, records):
+        self.page = page
+        self.filters = filters
+        self.loaded = True
+        self.records = records[:self.PAGE_SIZE]
+        self._page_starts = starts[:page+1]
+        if len(records) > self.PAGE_SIZE:
+            self._page_starts.append(self.records[-1]["id"])
+        self.replay.clear_record()
+        blocker = QtCore.QSignalBlocker(self.table)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.clearContents()
+            self.table.setRowCount(len(self.records))
+            for row, record in enumerate(self.records):
+                mode = {"manual": "指定", "automatic": "自动"}.get(record["task_mode"], "—")
+                values = (str(record["id"]), record_datetime(record["created_utc"]),
+                          f'{record["center_hz"]/1e6:.6f}', f'{record["bandwidth_hz"]/1e6:.6f}',
+                          str(record["class_name"]), f'{record["confidence"]:.1%}', mode)
+                for column, value in enumerate(values):
+                    self.table.setItem(row, column, QtWidgets.QTableWidgetItem(value))
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            blocker.unblock()
+        self.status.setText(f"第 {page + 1} 页 · 本页 {len(self.records)} 条")
 
     def _selected(self):
         row = self.table.currentRow()
@@ -483,7 +620,8 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
 
     def _select_record(self):
         record = self._selected()
-        self.load_button.setEnabled(record is not None and self.store is not None)
+        for button in (self.load_button, self.download_button):
+            button.setEnabled(record is not None and not self._working)
         if record is None:
             self.model.setText("选择记录查看模型来源")
         else:
@@ -493,21 +631,53 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
 
     def load_selected(self):
         record = self._selected()
-        if record is not None and self.store is not None:
-            self.replay.replay_record(record, self.store)
+        if record is None or self._working:
+            return
+        if self.replay.record and self.replay.record["id"] == record["id"] and self.replay.raw_iq is not None:
+            self.replay._stop_playback()
+            return
+        path = self.path
+
+        def read_iq():
+            iq, rate = _history_read(path, RecognitionStore.load_iq, record["id"])
+            return record, iq, rate
+
+        self._start_job("replay", f"正在读取记录 {record['id']} 的 IQ…", read_iq)
+
+    def _iq_save_path(self, record):
+        name = (f"record-{record['id']}_fc{record['center_hz']/1e6:.6f}MHz"
+                f"_bw{record['bandwidth_hz']/1e6:.6f}MHz.wav")
+        dialog = QtWidgets.QFileDialog(self, "下载选中 IQ")
+        dialog.setAcceptMode(QtWidgets.QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilter("IQ WAV (*.wav)")
+        dialog.setDefaultSuffix("wav")
+        dialog.selectFile(name)
+        return dialog.selectedFiles()[0] if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted else ""
+
+    def download_selected(self):
+        record = self._selected()
+        if record is None or self._working:
+            return
+        destination = self._iq_save_path(record)
+        if not destination:
+            return
+        path, record_id = self.path, record["id"]
+        cached = None
+        if self.replay.record and self.replay.record["id"] == record_id and self.replay.raw_iq is not None:
+            cached = (self.replay.raw_iq, self.replay.sample_rate)
+        self._start_job("download", f"正在下载记录 {record_id} 的 IQ…",
+                        lambda: _download_record(path, record_id, destination, cached))
 
     def hideEvent(self, event):
         self.replay._stop_playback()
         super().hideEvent(event)
 
     def shutdown(self):
+        self._generation += 1
         self.replay.clear_record()
-        self.replay.store = None
-        if self.store is not None:
-            self.store.close()
-            self.store = None
+        self.loaded = False
         self.records = []
+        self.page = 0
+        self._page_starts = [None]
         self.table.setRowCount(0)
-        self.previous_page.setEnabled(False)
-        self.next_page.setEnabled(False)
-        self.load_button.setEnabled(False)
+        self._set_working(False)

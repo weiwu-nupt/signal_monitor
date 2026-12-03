@@ -83,7 +83,7 @@ class ReceiverPagesManager(QtCore.QObject):
         self.act_disconnect.triggered.connect(self.controller.disconnect_receiver)
 
         self.history_page = None
-        mbar.addAction("数据库回放", self._show_history)
+        mbar.addAction("数据回放", self._show_history)
 
     def _show_receiver(self):
         self.stack.setCurrentWidget(self.pages[RxMode.FFM])
@@ -95,8 +95,8 @@ class ReceiverPagesManager(QtCore.QObject):
             self.history_page.return_to_monitor.connect(self._show_receiver)
             self.stack.addWidget(self.history_page)
         self.stack.setCurrentWidget(self.history_page)
-        if self.history_page.store is None:
-            QtCore.QTimer.singleShot(0, self.history_page.refresh)
+        if not self.history_page.loaded:
+            self.history_page.refresh()
 
     def _open_database_settings(self):
         from .database_settings import PostgreSQLSettingsDialog
