@@ -176,7 +176,11 @@ class KudpSpectrumReceiver:
                         if generation != last_generation:
                             reassembler.reset_session(self.session)
                             last_generation = generation
-                            last_narrow = last_published = -float("inf")
+                            # After thaw, give fine spectra a fresh chance when
+                            # both streams are subscribed. A fast coarse frame
+                            # must not always claim the first slot of a round.
+                            last_narrow = time.monotonic() if self.mask == 3 else -float("inf")
+                            last_published = -float("inf")
                             wide_id = None
                         now = time.monotonic()
                         if fragment.kind == WB:

@@ -72,7 +72,7 @@ class ReceiverPagesManager(QtCore.QObject):
 
         # 参数配置
         m_cfg = mbar.addMenu("参数配置")
-        act_fpga = m_cfg.addAction("查看 FPGA UDP 频谱（诊断）…")
+        act_fpga = m_cfg.addAction("FPGA UDP 频谱…")
         act_fpga.triggered.connect(self._open_fpga_udp)
         act_rx = m_cfg.addAction("接收机配置...")
         act_rx.triggered.connect(self._open_cfg_dialog)

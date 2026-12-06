@@ -276,6 +276,10 @@ class FFMPage(_BasePage):
         self.fpga_dc_filter.toggled.connect(self.controller.set_fpga_narrow_dc_filter)
         self.fpga_dc_filter.hide()
         panel.layout().insertWidget(0, self.fpga_dc_filter)
+        self.fpga_stream_info = QtWidgets.QLabel()
+        self.fpga_stream_info.setWordWrap(True)
+        self.fpga_stream_info.hide()
+        layout.addWidget(self.fpga_stream_info)
         self.recognition_status = QtWidgets.QLabel()
         self.recognition_status.setWordWrap(True)
         self.recognition_status.hide()
@@ -355,7 +359,7 @@ class FFMPage(_BasePage):
 
     def _connection_changed(self, connected):
         if self._live_worker is None:
-            self.fpga_recognition_button.setEnabled(connected and not self.controller.fpga_udp_active)
+            self.fpga_recognition_button.setEnabled(connected)
             if not self.controller.fpga_udp_active:
                 self._set_recognition_status("")
         self.spectrum.clear_trace()
@@ -372,14 +376,14 @@ class FFMPage(_BasePage):
         self._update_level_scale()
         self.waterfall.clear_history()
         self._last_ffm_update_ms = 0
-        self.show_recognition.setVisible(not enabled)
         self.fpga_dc_filter.setVisible(enabled)
-        self.fpga_recognition_button.setVisible(not enabled)
+        self.fpga_stream_info.setVisible(enabled)
+        self.fpga_stream_info.setText("频谱来源：FPGA UDP" if enabled else "")
         self._clear_fpga_candidates()
         self.fpga_table.setVisible(False)
         if enabled:
             self.controller.set_fpga_narrow_dc_filter(self.fpga_dc_filter.isChecked())
-        self._set_recognition_status('FPGA UDP 频谱仅用于查看' if enabled else '')
+        self._set_recognition_status("")
         self._last_fpga_trace = None
 
     def _toggle_fpga_recognition(self):
@@ -434,7 +438,7 @@ class FFMPage(_BasePage):
         self._receiver_snapshot_id = 0
         self._spectrum_stitcher.configure(*self._configured_band)
         self._set_display_paused(False)
-        self.controller.freeze_receiver_spectrum(False)
+        self.controller.freeze_recognition_spectrum(False)
         if self._manual_run:
             self._clear_fpga_candidates()
             self._set_recognition_status("已锁定指定信号列表，准备循环下发…")
@@ -457,9 +461,10 @@ class FFMPage(_BasePage):
     @QtCore.pyqtSlot()
     def _on_fpga_recognition_ready(self):
         if self._live_worker is not None and not self._live_worker.cancelled.is_set():
+            source = "FPGA UDP" if self.controller.fpga_udp_active else "接收机"
             self._set_recognition_status("识别已就绪，准备指定任务…" if self._manual_run else
                                          "识别已就绪，检测冻结帧…" if self._live_busy else
-                                         "识别已就绪，等待接收机完整频谱帧")
+                                         f"识别已就绪，等待{source}完整频谱帧")
 
     @QtCore.pyqtSlot()
     def _on_fpga_round_done(self):
@@ -470,7 +475,7 @@ class FFMPage(_BasePage):
         self._live_busy = False
         self._set_recognition_status("本帧识别已完成，等待下一帧")
         self._spectrum_stitcher.configure(*self._configured_band)
-        self.controller.freeze_receiver_spectrum(False)
+        self.controller.freeze_recognition_spectrum(False)
 
     @QtCore.pyqtSlot(str)
     def _on_fpga_recognition_stopped(self, error):
@@ -481,10 +486,27 @@ class FFMPage(_BasePage):
         for control in (self.task_mode, self.model_import, self.manual_targets):
             control.setEnabled(True)
         self._recognition_mode_changed(self.task_mode.currentIndex())
-        self.fpga_recognition_button.setEnabled(connected and not self.controller.fpga_udp_active)
+        self.fpga_recognition_button.setEnabled(connected)
         self.btn_apply.setEnabled(connected)
         self._set_recognition_status(f"闭环停止：{error}" if error else "实时识别已停止")
         self._manual_run = False
+
+    def _freeze_auto_frame(self):
+        if self._live_worker is None or self._manual_run or self._live_worker.cancelled.is_set():
+            return False
+        self._live_busy = True
+        self.controller.freeze_recognition_spectrum(True)
+        self._clear_fpga_candidates()
+        return True
+
+    def _submit_auto_frame(self, message_id, levels, axis, source, *, kind=None):
+        from .fpga_recognition import ReceiverSpectrum
+
+        frame = ReceiverSpectrum(message_id, levels, axis[0], (axis[-1] - axis[0]) / (len(axis) - 1),
+                                 self.recognition_bandwidth.narrow_peak_db,
+                                 self.recognition_bandwidth.center_ignore_hz, kind)
+        self._set_recognition_status(f"{source}频谱 #{message_id} 已冻结")
+        self._live_worker.submit(frame, *self._configured_band, self.controller.recognition_filter)
 
     def _clear_fpga_candidates(self):
         for region in self._fpga_regions:
@@ -570,7 +592,10 @@ class FFMPage(_BasePage):
             return  # Discard frames decoded before the checkbox changed.
         rf_center_hz, span = self._configured_band
         left, right = frame.frequencies_hz.searchsorted([-span / 2, span / 2])
+        if right - left < 2:
+            return
         levels = frame.levels_db[left:right]
+        start_round = self._freeze_auto_frame()
         trace = (frame.kind, frame.narrow_dc_filter)
         if trace != self._last_fpga_trace:
             self.spectrum.clear_trace()
@@ -583,7 +608,7 @@ class FFMPage(_BasePage):
         rf_axis_hz = rf_center_hz + frame.frequencies_hz[left:right]
         self.spectrum.update_spectrum(rf_axis_hz, levels, render=False)
         now = QtCore.QDateTime.currentMSecsSinceEpoch()
-        if now - self._last_ffm_update_ms < self._refresh_ms:
+        if not start_round and now - self._last_ffm_update_ms < self._refresh_ms:
             return
         self._last_ffm_update_ms = now
         self.spectrum.render_trace()
@@ -598,10 +623,13 @@ class FFMPage(_BasePage):
         elif frame.kind == NB:
             dc_status = ' · 原始功率'
         spacing = frame.frequencies_hz[1] - frame.frequencies_hz[0]
-        self._set_recognition_status(
+        self.fpga_stream_info.setText(
             f'FPGA UDP {kind} #{frame.message_id}\n'
-            f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}\n检测 {len(targets)} 路 · '
-            f'符合识别带宽 {selected} 路（仅供查看）')
+            f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}' +
+            (f'\n预览检测 {len(targets)} 路 · 符合带宽 {selected} 路' if self._live_worker is None else ""))
+        if start_round:
+            self._submit_auto_frame(frame.message_id, levels, rf_axis_hz, "FPGA UDP ",
+                                    kind="fine" if frame.kind == NB else "coarse")
 
     def _trace_mode_changed(self, mode):
         self.spectrum.set_trace_mode(mode)
@@ -697,12 +725,7 @@ class FFMPage(_BasePage):
             return
         # Process every completed frame so peaks/averages survive display throttling.
         axis = complete.freq_axis_hz
-        start_round = (self._live_worker is not None and not self._manual_run
-                       and not self._live_worker.cancelled.is_set())
-        if start_round:
-            self._live_busy = True
-            self.controller.freeze_receiver_spectrum(True)
-            self._clear_fpga_candidates()
+        start_round = self._freeze_auto_frame()
         display_levels = complete.levels_db - RECEIVER_DBUV_TO_DBM_OFFSET
         self.spectrum.update_spectrum(axis, display_levels, render=False)
         now = QtCore.QDateTime.currentMSecsSinceEpoch()
@@ -713,15 +736,8 @@ class FFMPage(_BasePage):
         if self.show_waterfall.isChecked():
             self.waterfall.push_row(display_levels)
         if start_round:
-            from .fpga_recognition import ReceiverSpectrum
-
             self._receiver_snapshot_id += 1
-            frame = ReceiverSpectrum(self._receiver_snapshot_id, complete.levels_db,
-                                     axis[0], (axis[-1] - axis[0]) / (len(axis) - 1),
-                                     self.recognition_bandwidth.narrow_peak_db,
-                                     self.recognition_bandwidth.center_ignore_hz)
-            self._set_recognition_status(f"接收机频谱 #{frame.message_id} 已冻结")
-            self._live_worker.submit(frame, *self._configured_band, self.controller.recognition_filter)
+            self._submit_auto_frame(self._receiver_snapshot_id, complete.levels_db, axis, "接收机")
 
 
 # ============================================================

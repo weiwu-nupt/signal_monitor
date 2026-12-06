@@ -356,22 +356,39 @@ class ReceiverController(QtCore.QObject):
         from .fpga_recognition import FPGARecognitionWorker
         from .kudp_receiver import KudpSpectrumReceiver
 
-        if self.fpga_udp_active or not self.tcp.is_connected() or self._mode != RxMode.FFM or not self._running:
-            raise RuntimeError("请先连接接收机并启动 FFM 频谱")
         if self._fpga_worker is not None:
             raise RuntimeError("已有识别任务")
-        # Match the SDK relay: keep a coarse subscription lease for the RESULT
-        # session, without forwarding any FPGA spectrum to the application.
-        self._fpga_control = KudpSpectrumReceiver(config.board, config.listen, mask=1,
-                                                  board_tx_port=config.board_tx_port,
-                                                  control_only=True)
-        worker = FPGARecognitionWorker(self._fpga_control, config, self)
+        if not self.is_connected() or self._mode != RxMode.FFM or not self._running:
+            raise RuntimeError("请先连接接收机或订阅 FPGA UDP 频谱")
+        stream = self._fpga_udp
+        if stream is not None:
+            # Use the active subscription's socket and session for RESULT/ACK.
+            worker = FPGARecognitionWorker(stream, config, self, spectrum_source="fpga_udp")
+            stream.defer_detection = True
+        else:
+            # RF receiver mode still uses a dedicated FPGA control-only session.
+            control = KudpSpectrumReceiver(config.board, config.listen, mask=1,
+                                           board_tx_port=config.board_tx_port, control_only=True)
+            try:
+                worker = FPGARecognitionWorker(control, config, self)
+            except Exception:
+                control.close()
+                raise
+            self._fpga_control = control
         self._fpga_worker = worker
         worker.stopped.connect(self._fpga_recognition_stopped)
         return worker
 
     def freeze_receiver_spectrum(self, frozen):
         self.udp.freeze_spectra(frozen)
+
+    def freeze_recognition_spectrum(self, frozen):
+        if self._fpga_udp is not None:
+            self._fpga_udp.freeze_spectra(frozen)
+            if not frozen:
+                self._fpga_wait_since = time.monotonic()
+        else:
+            self.freeze_receiver_spectrum(frozen)
 
     @QtCore.pyqtSlot(str)
     def _fpga_recognition_stopped(self, error):
@@ -382,6 +399,9 @@ class ReceiverController(QtCore.QObject):
         if self._fpga_stop_requested:
             self._fpga_stop_requested = False
             self._stop_internal()
+        elif self._fpga_udp is not None:
+            self._fpga_udp.defer_detection = False
+            self.freeze_recognition_spectrum(False)
         elif not error:
             self.freeze_receiver_spectrum(False)
 

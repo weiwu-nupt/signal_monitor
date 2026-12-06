@@ -122,7 +122,8 @@ class FpgaUdpDialog(QtWidgets.QDialog):
             ("订阅频谱", self.streams),
         ):
             form.addRow(label, field)
-        hint = QtWidgets.QLabel("右侧中心频率用于换算显示频轴。监听端口由本程序独占。")
+        hint = QtWidgets.QLabel("请在「监视任务」填写板卡实际射频中心频率。"
+                                "实时识别与频谱共用本次 UDP 会话；IQ 仍由 XDMA 采集。")
         hint.setWordWrap(True)
         form.addRow(hint)
         buttons = QtWidgets.QDialogButtonBox(

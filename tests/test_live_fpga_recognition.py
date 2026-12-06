@@ -132,12 +132,12 @@ class LiveFPGARecognitionTests(unittest.TestCase):
     def test_model_receives_real_output_rate_before_round_done(self):
         with tempfile.TemporaryDirectory() as directory:
             order = []
-            next_frame = ReceiverSpectrum(13, np.zeros(33), 1.84e9, 10e6)
+            next_frame = ReceiverSpectrum(13, np.zeros(33), 1.84e9, 10e6, spectrum_kind="fine")
             completed_rounds, processed_lanes = [], []
             worker = FPGARecognitionWorker(
                 SimpleNamespace(board=("board", 1234), send_target_result=lambda *_a, **_kw: 17),
                 SimpleNamespace(recorder="rec", scratch=directory, sudo=False,
-                                capture_mode=0, checkpoint="fake.pt"),
+                                capture_mode=0, checkpoint="fake.pt"), spectrum_source="fpga_udp",
             )
             def collect(channels, timeout, *, after, skip_first, retired_channels):
                 order.append("collect")
@@ -169,7 +169,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             errors = []
             worker.round_done.connect(done)
             worker.stopped.connect(errors.append)
-            worker.submit(ReceiverSpectrum(12, np.zeros(33), 1.84e9, 10e6), 2e9, 320e6, TargetFilter())
+            worker.submit(ReceiverSpectrum(12, np.zeros(33), 1.84e9, 10e6, spectrum_kind="coarse"),
+                          2e9, 320e6, TargetFilter())
             detections = [Target("narrow", 0, 20_000_000, 5_000_000, 0),
                           Target("narrow", 0, 40_000_000, 5_000_001, 0),
                           Target("narrow", 0, 79_000_000, 100_000, 0)]
@@ -202,6 +203,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 self.assertEqual(order, ["collect", ("infer", 400_000), "collect",
                                          ("infer", 12_800_000), ("infer", 20_000_000), "done"] * 2)
                 saved = [call.args[2] for call in store.return_value.save.call_args_list]
+                self.assertEqual(store.return_value.start_session.call_args.args[2]["spectrum_source"], "fpga_udp")
+                self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"]*3 + ["fine"]*3)
                 self.assertEqual([(m["channel_slot"], m["center_hz"], m["board_commit_count"]) for m in saved],
                                  [(0, 2.079e9, 17), (126, 2.04e9, 17), (0, 2.02e9, 17)] * 2)
 

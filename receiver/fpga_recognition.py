@@ -45,6 +45,7 @@ class ReceiverSpectrum:
     bin_spacing_hz: float
     narrow_peak_db: float = DEFAULT_NARROW_PEAK_DB
     center_ignore_hz: float = DEFAULT_CENTER_IGNORE_HZ
+    spectrum_kind: str | None = None
 
 
 def detect_receiver_spectrum(detector, frame, rf_center_hz):
@@ -143,10 +144,11 @@ class FPGARecognitionWorker(QtCore.QObject):
     round_done = QtCore.pyqtSignal()
     stopped = QtCore.pyqtSignal(str)
 
-    def __init__(self, stream, config, parent=None):
+    def __init__(self, stream, config, parent=None, *, spectrum_source="receiver_ffm"):
         super().__init__(parent)
         self.stream = stream
         self.config = config
+        self.spectrum_source = spectrum_source
         self.cancelled = threading.Event()
         self.jobs = Queue(maxsize=1)
         self.thread = threading.Thread(target=self._run, name="fpga-recognition")
@@ -184,12 +186,13 @@ class FPGARecognitionWorker(QtCore.QObject):
                                       prediction_policy="map_top1",
                                       raw_classes=list(recognizer.raw_class_names))
             session_id = store.start_session(
-                f"接收机 FFM / KU115 {self.stream.board[0]}:{self.stream.board[1]}",
+                f'{"FPGA UDP" if self.spectrum_source == "fpga_udp" else "接收机 FFM"} / '
+                f'KU115 {self.stream.board[0]}:{self.stream.board[1]}',
                 self.config.checkpoint,
                 {"wide_threshold_hz": hardware.NB_MAX_BW_HZ,
                  "source_sample_rate_hz": SYSTEM_SAMPLE_RATE_HZ,
                  "classes": list(recognizer.class_names), "iq_source": "XDMA",
-                 "spectrum_source": "receiver_ffm", "task_mode": task_mode,
+                 "spectrum_source": self.spectrum_source, "task_mode": task_mode,
                  "spectrum_detector": "adaptive_receiver_v2" if manual is None else None,
                  **model_settings},
                 model_sha256=digest,
@@ -237,6 +240,7 @@ class FPGARecognitionWorker(QtCore.QObject):
                             iq, entry["output_rate_hz"],
                             dict(signal_id=identifier, frame=round_number, batch=number,
                                  spectrum_snapshot_id=frame.message_id if frame else None, board_commit_count=commit,
+                                 spectrum_kind=frame.spectrum_kind if frame else None,
                                  task_mode=task_mode,
                                  narrow_peak_threshold_db=frame.narrow_peak_db if frame else None,
                                  center_ignore_hz=frame.center_ignore_hz if frame else None,

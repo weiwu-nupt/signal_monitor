@@ -182,6 +182,85 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(page.fpga_table.rowCount(), 0)
             np.testing.assert_equal(page.spectrum.values, second.levels_db - 107)
 
+    def test_fpga_udp_round_uses_frozen_frame_and_actual_rf_center(self):
+        from fpga_closed_loop import EnergyDetector
+        from receiver.fpga_recognition import detect_receiver_spectrum
+
+        page, jobs = self.page, []
+        page.panel.center.setText(750_000_000)
+        page._apply_display_axes(page.get_config())
+        stream = Mock()
+        page.controller._fpga_udp = stream
+        page._fpga_stream_changed(True)
+        page._connection_changed(True)
+        page._live_worker = SimpleNamespace(cancelled=Event(), submit=lambda *job: jobs.append(job))
+        try:
+            self.assertTrue(page.fpga_recognition_button.isEnabled())
+            self.assertFalse(page.fpga_recognition_button.isHidden())
+            self.assertFalse(page.show_recognition.isHidden())
+            offsets = np.arange(-4e6, 4e6, 50e3)
+            levels = np.zeros_like(offsets)
+            levels[59:62] = 22
+            levels[60] = 24
+            page._last_ffm_update_ms = QtCore.QDateTime.currentMSecsSinceEpoch()
+            page._on_fpga_spectrum(KudpSpectrum(WB, 35, offsets, levels, ()))
+            page._on_fpga_spectrum(KudpSpectrum(WB, 36, offsets, levels + 5, ()))
+
+            stream.freeze_spectra.assert_called_once_with(True)
+            self.assertEqual(len(jobs), 1)
+            frame, center, span, _ = jobs[0]
+            self.assertEqual((center, span, frame.message_id, frame.spectrum_kind),
+                             (750e6, 320e6, 35, "coarse"))
+            target, = detect_receiver_spectrum(EnergyDetector(smoothing=0), frame, center)
+            self.assertEqual((target.center_hz, target.bandwidth_hz), (-1_000_000, 150_000))
+            self.assertEqual(page.spectrum.frequencies[np.argmax(page.spectrum.values)], 749e6)
+            np.testing.assert_equal(page.spectrum.rendered_levels, levels)
+
+            page._on_fpga_round_done()
+            stream.freeze_spectra.assert_called_with(False)
+            page._on_fpga_spectrum(KudpSpectrum(NB, 37, offsets, levels + 5, ()))
+            self.assertEqual([job[0].message_id for job in jobs], [35, 37])
+            self.assertEqual(jobs[1][0].spectrum_kind, "fine")
+        finally:
+            page._live_worker = None
+            page.controller._fpga_udp = None
+
+    def test_fpga_udp_recognition_shares_socket_and_stopping_only_recognition_keeps_it_open(self):
+        from receiver.fpga_recognition import FPGARecognitionConfig
+        from pathlib import Path
+
+        controller = self.page.controller
+        stream = Mock()
+        stream.defer_detection = False
+        controller._fpga_udp = stream
+        controller._running = True
+        controller._mode = RxMode.FFM
+        config = FPGARecognitionConfig(Path("model.pt"))
+        try:
+            with patch("receiver.kudp_receiver.KudpSpectrumReceiver") as new_socket:
+                worker = controller.create_fpga_recognition(config)
+                new_socket.assert_not_called()
+            self.assertIs(worker.stream, stream)
+            self.assertEqual(worker.spectrum_source, "fpga_udp")
+            self.assertTrue(stream.defer_detection)
+            worker.stopped.emit("mock recognition error")
+            stream.close.assert_not_called()
+            stream.freeze_spectra.assert_called_once_with(False)
+            self.assertFalse(stream.defer_detection)
+            self.assertTrue(controller.fpga_udp_active)
+            self.assertFalse(controller.fpga_recognizing)
+
+            worker = controller.create_fpga_recognition(config)
+            controller.stop()
+            self.assertTrue(worker.cancelled.is_set())
+            stream.close.assert_not_called()
+            worker.stopped.emit("")
+            stream.close.assert_called_once_with()
+            self.assertFalse(controller.fpga_udp_active)
+            self.assertFalse(controller.running)
+        finally:
+            controller._fpga_worker = controller._fpga_udp = None
+
     def test_recognition_marks_draw_when_enabled_before_detections_arrive(self):
         page = self.page
         page.show_recognition.setChecked(True)
