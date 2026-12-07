@@ -198,7 +198,8 @@ class FPGARecognitionWorker(QtCore.QObject):
                 model_sha256=digest,
             )
             pipeline = PacketRecognitionPipeline(recognizer, store, session_id)
-            detector = EnergyDetector(smoothing=0)
+            fpga_udp = self.spectrum_source == "fpga_udp"
+            detector = EnergyDetector(smoothing=0, track_fft_noise_floor=fpga_udp)
             self.ready.emit()
             round_number = 0
             fixed_plan = None
@@ -216,8 +217,10 @@ class FPGARecognitionWorker(QtCore.QObject):
                             raise ValueError("指定列表没有可下发的信号")
                         fixed_plan = (center, batches)
                     else:
-                        targets = detect_receiver_spectrum(detector, frame, center)
-                        rows, batches = plan_live_batches(classify_live_targets(targets, span), selected_filter)
+                        targets = classify_live_targets(detect_receiver_spectrum(detector, frame, center), span)
+                        if fpga_udp:
+                            targets = [target for target in targets if target.bandwidth_hz <= hardware.WB_MAX_BW_HZ]
+                        rows, batches = plan_live_batches(targets, selected_filter)
                         self.targets.emit(rows)
                 else:
                     center, batches = fixed_plan

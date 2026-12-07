@@ -399,6 +399,8 @@ class EnergyDetector:
         smoothing: float = 0.65,
         occupied_bandwidth_percent: float = 0.99,
         wide_min_bandwidth_hz: float = 1_000_000.0,
+        *,
+        track_fft_noise_floor: bool = False,
     ):
         if (
             snr_db <= 0
@@ -427,6 +429,7 @@ class EnergyDetector:
         self.smoothing = smoothing
         self.occupied_bandwidth_percent = occupied_bandwidth_percent
         self.wide_min_bandwidth_hz = wide_min_bandwidth_hz
+        self.track_fft_noise_floor = track_fft_noise_floor
         self._smoothed: dict[object, np.ndarray] = {}
         self._settings_lock = threading.Lock()
 
@@ -536,6 +539,22 @@ class EnergyDetector:
             grouped.append((left, right))
         return grouped
 
+    @staticmethod
+    def _fft_noise_background(envelope, bin_hz, snr_db):
+        """Interpolate the noise platform between quiet FFT blocks."""
+        block_bins = max(16, round(1_000_000 / bin_hz))
+        starts = np.arange(0, len(envelope), block_bins)
+        stops = np.minimum(starts + block_bins, len(envelope))
+        centers = (starts + stops - 1) / 2
+        floors = np.array([np.median(envelope[start:stop]) for start, stop in zip(starts, stops)])
+        # Track gradual background tilt (up to 1 dB per 10 MHz). Blocks
+        # that rise too far above nearby quiet blocks cannot train the floor.
+        drift = centers * bin_hz / 10_000_000
+        from_left = np.minimum.accumulate(floors - drift) + drift
+        from_right = np.minimum.accumulate((floors + drift)[::-1])[::-1] - drift
+        quiet = floors <= np.minimum(from_left, from_right) + snr_db / 2
+        return np.interp(np.arange(len(envelope)), centers[quiet], floors[quiet])
+
     def _detect_occupied_regions(self, values, levels_db, noise_floor_db,
                                  snr_db, center_hz, bandwidth_hz,
                                  target_type, max_targets, narrow_peak_gate=None, *,
@@ -570,12 +589,15 @@ class EnergyDetector:
         for start in range(0, len(envelope), block_rows):
             stop = min(start + block_rows, len(envelope))
             envelope[start:stop] = np.median(windows[start:stop], axis=1)
+        detection_floor_db = noise_floor_db
+        if self.track_fft_noise_floor:
+            detection_floor_db = self._fft_noise_background(envelope, bin_hz, snr_db)
         broad = []
-        for left, right in intervals(envelope >= noise_floor_db + snr_db):
+        for left, right in intervals(envelope >= detection_floor_db + snr_db):
             if (right-left+1)*bin_hz < self.wide_min_bandwidth_hz:
                 continue
             segment = envelope[left:right+1]
-            edge_level = max(noise_floor_db+snr_db, float(np.percentile(segment, 90))-26.0)
+            edge_level = float(np.percentile(segment, 90)) - 26.0
             for start, stop in intervals(segment >= edge_level):
                 if (stop-start+1)*bin_hz >= self.wide_min_bandwidth_hz:
                     broad.append((left+start, left+stop))
@@ -601,7 +623,7 @@ class EnergyDetector:
             stop = min(len(values), start+noise_block)
             anchors.append((start+stop-1)/2)
             floors.append(float(np.percentile(levels_db[start:stop], 20)))
-        local_noise = np.maximum(noise_floor_db, np.interp(np.arange(len(values)), anchors, floors))
+        local_noise = np.maximum(detection_floor_db, np.interp(np.arange(len(values)), anchors, floors))
         active = levels_db >= local_noise + snr_db
         usable_training = np.ones(len(values), dtype=bool) if receiver_profile else None
         for left, right in merged:

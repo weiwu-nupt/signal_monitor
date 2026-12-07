@@ -25,14 +25,16 @@ New-Item -ItemType Directory -Path (Join-Path $staging 'receiver') | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $projectRoot 'receiver') -File |
     Where-Object { $_.Extension -in '.py', '.ini' -and $_.Name -ne 'file_replay.py' } |
     Copy-Item -Destination (Join-Path $staging 'receiver')
+Copy-Item -LiteralPath (Join-Path $projectRoot 'receiver\assets') -Destination (Join-Path $staging 'receiver') -Recurse
 Copy-Item -LiteralPath (Join-Path $projectRoot 'rec_fifo_128ch') -Destination $staging
 
-@'
+$launcher = @'
 #!/usr/bin/env sh
 set -eu
 APP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec python3 "$APP_DIR/main.py" "$@"
-'@ | Set-Content -LiteralPath (Join-Path $staging 'run.sh') -NoNewline -Encoding utf8
+'@
+[System.IO.File]::WriteAllText((Join-Path $staging 'run.sh'), ($launcher -replace "`r`n", "`n") + "`n")
 
 @'
 # Signal Monitor for Linux
@@ -76,7 +78,8 @@ and maps the 20 network outputs to 14 business classes. The entire original
 IQ record remains available for replay, including any short final remainder.
 
 Recognition defaults to automatic detection, repeated once per complete
-spectrum from the active input. “指定信号（循环）” repeatedly dispatches the same list of center
+spectrum from the active input. FPGA UDP automatic recognition skips
+candidates wider than 62.5 MHz. “指定信号（循环）” repeatedly dispatches the same list of center
 frequencies and bandwidths in MHz until stopped, without automatic detection.
 Monitoring stays live while the fixed list runs. CSV imports
 use the header `center_mhz,bandwidth_mhz`. Targets must fit the configured RF

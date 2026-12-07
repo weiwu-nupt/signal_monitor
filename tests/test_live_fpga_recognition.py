@@ -166,12 +166,15 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 else:
                     worker.cancelled.set()
 
-            errors = []
+            errors, rows = [], []
             worker.round_done.connect(done)
             worker.stopped.connect(errors.append)
+            worker.targets.connect(rows.extend)
             worker.submit(ReceiverSpectrum(12, np.zeros(33), 1.84e9, 10e6, spectrum_kind="coarse"),
                           2e9, 320e6, TargetFilter())
-            detections = [Target("narrow", 0, 20_000_000, 5_000_000, 0),
+            detections = [Target("wide", 0, -100_000_000, 62_500_001, 0),
+                          Target("wide", 0, -40_000_000, 62_500_000, 0),
+                          Target("narrow", 0, 20_000_000, 5_000_000, 0),
                           Target("narrow", 0, 40_000_000, 5_000_001, 0),
                           Target("narrow", 0, 79_000_000, 100_000, 0)]
             with (
@@ -192,7 +195,10 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 factory.assert_called_once()
                 capture.start.assert_called_once()
                 capture.close.assert_called_once()
-                self.assertEqual(capture.wait_for_frames.call_count, 4)
+                detector.assert_called_once_with(smoothing=0, track_fft_noise_floor=True)
+                self.assertEqual(capture.wait_for_frames.call_count, 6)
+                self.assertEqual([target.bandwidth_hz for _, target, _ in rows],
+                                 [62_500_000, 5_000_000, 5_000_001, 100_000] * 2)
                 detected_power, detected_center, detected_span, kind, points = (
                     detector.return_value.detect.call_args.args)
                 np.testing.assert_equal(detected_power, np.ones(33))
@@ -201,12 +207,14 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                                  {"narrow_peak_gate": (5_000_000, 10.0), "receiver_profile": True})
                 self.assertEqual(errors, [""])
                 self.assertEqual(order, ["collect", ("infer", 400_000), "collect",
-                                         ("infer", 12_800_000), ("infer", 20_000_000), "done"] * 2)
+                                         ("infer", 12_800_000), ("infer", 20_000_000),
+                                         "collect", ("infer", 204_800_000), "done"] * 2)
                 saved = [call.args[2] for call in store.return_value.save.call_args_list]
                 self.assertEqual(store.return_value.start_session.call_args.args[2]["spectrum_source"], "fpga_udp")
-                self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"]*3 + ["fine"]*3)
+                self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"] * 4 + ["fine"] * 4)
                 self.assertEqual([(m["channel_slot"], m["center_hz"], m["board_commit_count"]) for m in saved],
-                                 [(0, 2.079e9, 17), (126, 2.04e9, 17), (0, 2.02e9, 17)] * 2)
+                                 [(0, 2.079e9, 17), (126, 2.04e9, 17), (0, 2.02e9, 17),
+                                  (126, 1.96e9, 17)] * 2)
 
     def test_recorder_starts_in_one_file_per_frame_mode(self):
         from io import BytesIO
@@ -278,6 +286,53 @@ class LiveFPGARecognitionTests(unittest.TestCase):
         self.assertEqual(len(targets), 1)
         self.assertEqual(targets[0].center_hz, 1_500_000)
         self.assertEqual(targets[0].bandwidth_hz, 62_500)
+
+    def test_raw_fft_noise_is_not_a_full_span_wide_signal(self):
+        from fpga_closed_loop import EnergyDetector
+
+        # An unaveraged FFT has exponentially distributed noise power. Its
+        # deepest nulls must not turn a flat noise envelope into a 320 MHz band.
+        power = np.random.default_rng(19402).exponential(150.0, 409600)
+        power[286700:286760] = 15000.0
+        frame = ReceiverSpectrum(1, 10 * np.log10(power), 3.84e9, 781.25)
+        detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+        targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 4e9), 320e6)
+        self.assertFalse(any(t.target_type == "wide" for t in targets))
+        self.assertTrue(any(abs(t.center_hz - 64e6) < 100_000 for t in targets))
+
+    def test_noisy_wide_signals_keep_measured_bandwidth_above_hardware_limit(self):
+        from fpga_closed_loop import EnergyDetector
+
+        power = np.random.default_rng(19402).exponential(150.0, 409600)
+        # Retain weak real plateaus, including one exceeding the board's
+        # 62.5 MHz limit: detection must measure rather than clip its width.
+        power[40000:50000] *= 5
+        power[140000:240000] *= 5
+        frame = ReceiverSpectrum(1, 10 * np.log10(power), 3.84e9, 781.25)
+        detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+        targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 4e9), 320e6)
+        wide = [t for t in targets if t.target_type == "wide"]
+        self.assertEqual(len(wide), 2)
+        for target, bins in zip(wide, (10000, 100000)):
+            self.assertAlmostEqual(target.bandwidth_hz, bins * 781.25, delta=200_000)
+
+    def test_fpga_fft_background_tilt_does_not_join_distinct_wide_signals(self):
+        from fpga_closed_loop import EnergyDetector
+
+        freq_mhz = np.arange(409600) * 781.25 / 1e6
+        floor_db = np.interp(freq_mhz, [0, 76, 150, 320], [23, 23, 29, 29])
+        power = np.random.default_rng(27113).exponential(10 ** (floor_db / 10))
+        bands = [(1, 19.2), (21.2, 39.2), (46, 64.2), (172, 182), (270, 289), (291, 309)]
+        for low, high in bands:
+            power[(freq_mhz >= low) & (freq_mhz < high)] *= 250
+        frame = ReceiverSpectrum(1, 10 * np.log10(power), 1.84e9, 781.25)
+        detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+        targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 2e9), 320e6)
+        wide = [target for target in targets if target.target_type == "wide"]
+        self.assertEqual(len(wide), len(bands))
+        for target, (low, high) in zip(wide, bands):
+            self.assertAlmostEqual(target.center_hz, ((low + high) / 2 - 160) * 1e6, delta=200_000)
+            self.assertAlmostEqual(target.bandwidth_hz, (high - low) * 1e6, delta=200_000)
 
     def test_narrow_threshold_filters_only_weak_narrow_peaks(self):
         from fpga_closed_loop import EnergyDetector
