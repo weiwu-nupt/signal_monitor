@@ -27,6 +27,7 @@ class FrequencyInput(QWidget):
         maximum_hz: int | None = None,
         allow_empty: bool = False,
         field_name: str = "频率",
+        max_decimals: int = 9,
     ) -> None:
         super().__init__(parent)
         self.minimum_hz = minimum_hz
@@ -40,7 +41,7 @@ class FrequencyInput(QWidget):
         self.editor = QLineEdit()
         self.step_hz = 0
         self.editor.installEventFilter(self)
-        validator = QtGui.QDoubleValidator(-1e15, 1e15, 9, self.editor)
+        validator = QtGui.QDoubleValidator(-1e15, 1e15, max_decimals, self.editor)
         validator.setLocale(QtCore.QLocale.c())
         validator.setNotation(QtGui.QDoubleValidator.Notation.StandardNotation)
         self.editor.setValidator(validator)
@@ -67,7 +68,11 @@ class FrequencyInput(QWidget):
         if watched is self.editor and event.type() == QtCore.QEvent.Type.KeyPress and self.step_hz:
             if event.key() in (QtCore.Qt.Key.Key_Up, QtCore.Qt.Key.Key_Down):
                 try:
-                    value = self.value_hz() + (self.step_hz if event.key() == QtCore.Qt.Key.Key_Up else -self.step_hz)
+                    if self.value_hz() is None:
+                        return True
+                    # Keep fractional-Hz steps in the editor across successive key presses.
+                    delta = Decimal(str(self.step_hz))
+                    value = self._entered_hz() + (delta if event.key() == QtCore.Qt.Key.Key_Up else -delta)
                     if self.minimum_hz is not None:
                         value = max(self.minimum_hz, value)
                     if self.maximum_hz is not None:
@@ -87,7 +92,7 @@ class FrequencyInput(QWidget):
                 return name, factor
         return cls.UNITS[0]
 
-    def value_hz(self) -> int | None:
+    def _entered_hz(self) -> Decimal | None:
         value_text = self.editor.text().strip()
         if not value_text:
             if self.allow_empty:
@@ -99,6 +104,12 @@ class FrequencyInput(QWidget):
             raise ValueError(f"{self.field_name}请输入有效数值") from error
         if not value.is_finite():
             raise ValueError(f"{self.field_name}请输入有限数值")
+        return value
+
+    def value_hz(self) -> int | None:
+        value = self._entered_hz()
+        if value is None:
+            return None
         rounded = int(value.to_integral_value(rounding=ROUND_HALF_UP))
         if self.minimum_hz is not None and rounded < self.minimum_hz:
             raise ValueError(f"{self.field_name}不能小于 {self.format_hz(self.minimum_hz)}")

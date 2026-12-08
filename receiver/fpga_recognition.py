@@ -22,6 +22,7 @@ from .xdma_capture import (
 
 DEFAULT_NARROW_PEAK_DB = 10.0
 DEFAULT_CENTER_IGNORE_HZ = 300_000
+IQ_CAPTURE_TIMEOUT_S = 180.0
 
 
 @dataclass(frozen=True)
@@ -295,16 +296,14 @@ class FPGARecognitionWorker(QtCore.QObject):
         skip_first = channels & previous
         available_seconds = max(entry["frame_seconds"] * (1 + (entry["c2h_channel"] in skip_first))
                                 for _, entry in lanes)
-        # A 4 MiB IQ payload plus its headers can straddle SDK notifications.
-        # Budget an extra notification at the combined throughput of this batch.
-        notification_seconds = 1 / sum(1 / entry["frame_seconds"] for _, entry in lanes)
         self._previous_channels = channels
         primary_error = None
         try:
             commit = self.stream.send_target_result(payload, self.cancelled)
             for identifier, entry in lanes:
                 self.row_changed.emit(identifier, f"FPGA 已确认 · 采集 4 MiB · ch{entry['c2h_channel']}")
-            files = capture.wait_for_frames(channels, available_seconds + notification_seconds + 15,
+            # Start this budget only after the board confirms the batch.
+            files = capture.wait_for_frames(channels, IQ_CAPTURE_TIMEOUT_S,
                                             after=after, skip_first=skip_first,
                                             retired_channels=previous - channels)
             return files, commit

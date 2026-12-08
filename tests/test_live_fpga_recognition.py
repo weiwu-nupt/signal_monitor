@@ -125,6 +125,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 with self.assertRaisesRegex(TimeoutError, "缺少 IQ"):
                     worker._collect_batch(b"batch", [(1, dict(frame_seconds=1, c2h_channel=8,
                                                               output_rate_hz=4_000_000))], capture)
+                capture.wait_for_frames.assert_called_once_with(
+                    {8}, 180.0, after={}, skip_first=set(), retired_channels=set())
                 capture.close.assert_not_called()
             self.assertEqual(sequence, ["ready", worker._empty_batch, b"batch",
                                         worker._empty_batch, "stop"])
@@ -197,6 +199,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 capture.close.assert_called_once()
                 detector.assert_called_once_with(smoothing=0, track_fft_noise_floor=True)
                 self.assertEqual(capture.wait_for_frames.call_count, 6)
+                self.assertTrue(all(call.args[1] == 180.0 for call in capture.wait_for_frames.call_args_list))
                 self.assertEqual([target.bandwidth_hz for _, target, _ in rows],
                                  [62_500_000, 5_000_000, 5_000_001, 100_000] * 2)
                 detected_power, detected_center, detected_span, kind, points = (

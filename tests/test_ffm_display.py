@@ -501,10 +501,21 @@ class WindowTests(unittest.TestCase):
         self.app.sendEvent(panel.center.editor, event)
         self.assertEqual(panel.center.value_hz(), 2_000_025_000)
 
+    def test_fractional_tuning_does_not_accumulate_integer_rounding(self):
+        panel = self.page.panel
+        panel.span.setCurrentIndex(panel.span.findData(5000.0))
+        self.assertEqual(panel.step.currentText(), "390.625 Hz")
+        self.assertEqual(panel.center.step_hz, 390.625)
+        for _ in range(8):
+            self.app.sendEvent(panel.center.editor, QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Up, QtCore.Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(panel.center.value_hz(), 2_000_003_125)
+        self.assertEqual(panel.get_config().center_mhz, 2000.003125)
+
     def test_discrete_span_and_requested_limits(self):
         panel = self.page.panel
         self.assertEqual([panel.step.itemData(i) for i in range(panel.step.count())],
-                         [12.5, 25, 50, 100, 200])
+                         [25, 50, 100, 200])
         self.assertFalse(panel.span.isEditable())
         self.assertEqual(panel.span.currentText(), "320 MHz")
         expected = [2, 5, 10, 20, 40, 80, 160, 320]
@@ -513,10 +524,12 @@ class WindowTests(unittest.TestCase):
         for hz in (0, 8_000_000_000):
             panel.center.setText(hz)
             self.assertEqual(panel.get_config().center_mhz, hz / 1e6)
-        for index, mhz in enumerate(expected):
-            panel.span.setCurrentIndex(index)
+        for mhz, minimum_khz in zip(expected, (.390625, .390625, .78125, 1.5625, 3.125, 6.25, 12.5, 25)):
+            panel.span.setCurrentIndex(panel.span.findData(mhz * 1000))
             config = panel.get_config()
             self.assertEqual(config.span_khz, mhz * 1000)
+            self.assertEqual(panel.step.itemData(0), minimum_khz)
+            self.assertEqual(config.step_khz, minimum_khz)
             commands = []
             with patch.object(self.page.controller.tcp, "send_many", commands.extend):
                 self.page.controller._apply_ffm(config)
@@ -524,6 +537,11 @@ class WindowTests(unittest.TestCase):
         for invalid in (0, 1000, 3000, 409600):
             with self.assertRaises(ValueError):
                 FFMConfig(span_khz=invalid).validate()
+        with self.assertRaisesRegex(ValueError, "频谱步进"):
+            FFMConfig(span_khz=320_000, step_khz=12.5).validate()
+        panel.step.setCurrentIndex(panel.step.findData(50.0))
+        panel.span.setCurrentIndex(panel.span.findData(160_000))
+        self.assertEqual(panel.get_config().step_khz, 50.0)
 
     def test_user_parameter_list_and_zero_defaults(self):
         panel = self.page.panel

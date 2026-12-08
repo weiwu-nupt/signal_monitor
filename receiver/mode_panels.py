@@ -17,7 +17,7 @@ from .ffm_spectrum import level_range_text
 
 from .controller import (
     FFM_DEFAULT_LEVEL_INTERVAL, FFM_DEFAULT_REFERENCE_DBM, RECEIVER_DBUV_TO_DBM_OFFSET,
-    FFMConfig, FFM_SPANS_MHZ, PScanConfig, FScanConfig,
+    FFMConfig, FFM_SPANS_MHZ, PScanConfig, FScanConfig, ffm_steps_khz,
     MScanConfig, MScanChannel, DDCConfig, DDCChannel,
 )
 
@@ -25,7 +25,6 @@ from .controller import (
 DEMOD_MODES = ["IQ", "AM", "FM", "CW", "LSB", "USB", "PULSE", "PM", "DMR", "DPMR"]
 RF_MODES = ["NORMal", "LOWNoise", "LOWDistort"]
 DETECTORS = ["FAST", "POSitive", "AVERage", "RMS"]
-FFM_STEPS_KHZ = ["12.5", "25", "50", "100", "200"]
 FFM_BANDWIDTHS_KHZ = ["1.5", "2.4", "6", "9", "12", "15", "30", "50", "120", "150", "250", "300", "500"]
 
 
@@ -120,11 +119,15 @@ class FFMPanel(QtWidgets.QWidget):
 
         frequency, level, advanced = pages
         self.center = field(frequency, "中心频率", FrequencyInput(
-            2_000_000_000, minimum_hz=0, maximum_hz=8_000_000_000, field_name="中心频率"))
+            2_000_000_000, minimum_hz=0, maximum_hz=8_000_000_000,
+            field_name="中心频率", max_decimals=12))
         self.span = combo(frequency, "频谱带宽",
                           [(f"{mhz} MHz", float(mhz * 1000)) for mhz in FFM_SPANS_MHZ],
                           320000.0)
-        self.step = combo(frequency, "频谱步进", [(f"{x} kHz", float(x)) for x in FFM_STEPS_KHZ], 12.5)
+        self.step = field(frequency, "频谱步进", NoWheelComboBox())
+        self._update_steps()
+        self.span.currentIndexChanged.connect(self._update_steps)
+        self.step.currentIndexChanged.connect(self._update_tuning_step)
 
         offset = RECEIVER_DBUV_TO_DBM_OFFSET
         self.ref = number(level, "参考电平 dBm", -256 - offset, 256 - offset, FFM_DEFAULT_REFERENCE_DBM, 0)
@@ -158,14 +161,26 @@ class FFMPanel(QtWidgets.QWidget):
             layout.addStretch()
         self.attauto.currentIndexChanged.connect(lambda: self._toggle_att(bool(self.attauto.currentData())))
         self.center.setToolTip("中心频率范围：0～8000 MHz；上下方向键按频率步进调谐")
-        self.center.step_hz = int(self.step.currentData() * 1000)
-        self.step.currentIndexChanged.connect(lambda: setattr(self.center, "step_hz", int(self.step.currentData() * 1000)))
-        self.step.setToolTip("中心频率输入框上下方向键的调谐步进")
+        self.step.setToolTip("中心频率输入框上下方向键的调谐步进；最小步进随频谱带宽调整")
         self.dpx_refresh.setToolTip("当前用于频谱和瀑布图的显示刷新间隔；荧光谱尚未接入")
         self.beta_band.setToolTip("β% 带宽，默认 0")
         for editor in (self.ref, self.lvspan, self.interval_count):
             editor.textChanged.connect(self._update_range_hint)
         self._update_range_hint()
+
+    def _update_steps(self):
+        previous = self.step.currentData()
+        follow_minimum = self.step.currentIndex() <= 0
+        options = ffm_steps_khz(self.span.currentData())
+        with QtCore.QSignalBlocker(self.step):
+            self.step.clear()
+            for khz in options:
+                self.step.addItem(f"{khz:g} kHz" if khz >= 1 else f"{khz * 1000:g} Hz", khz)
+            self.step.setCurrentIndex(options.index(previous) if not follow_minimum and previous in options else 0)
+        self._update_tuning_step()
+
+    def _update_tuning_step(self):
+        self.center.step_hz = self.step.currentData() * 1000
 
     def set_fpga_units(self, enabled):
         unit = "dB" if enabled else "dBm"

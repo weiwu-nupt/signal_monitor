@@ -70,6 +70,8 @@ frequency and span in “监视任务”; this translates the baseband spectrum 
 absolute RF frequencies. This mode reuses the spectrum subscription for task
 commands and acknowledgements, including while the display is frozen.
 Both modes acquire IQ via XDMA and use the configured model and PostgreSQL.
+After the FPGA acknowledges each batch, the application waits up to 180
+seconds for its complete 4 MiB IQ frames. It proceeds as soon as they arrive.
 
 The model import also accepts V6 closed-set `best.pt` (TF224 input). Install
 SciPy and Matplotlib in the server's existing Python environment for V6.

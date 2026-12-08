@@ -55,6 +55,16 @@ class RxMode(Enum):
 
 # 用户确认的实际接收机频谱带宽档位（MHz）。
 FFM_SPANS_MHZ = (2, 5, 10, 20, 40, 80, 160, 320)
+FFM_MIN_STEP_KHZ = {
+    320: 25.0, 160: 12.5, 80: 6.25, 40: 3.125,
+    20: 1.5625, 10: .78125, 5: .390625, 2: .390625,
+}
+FFM_STEPS_KHZ = tuple(sorted(set(FFM_MIN_STEP_KHZ.values()) | {50., 100., 200.}))
+
+
+def ffm_steps_khz(span_khz):
+    minimum = FFM_MIN_STEP_KHZ[span_khz / 1000]
+    return tuple(step for step in FFM_STEPS_KHZ if step >= minimum)
 
 
 RECEIVER_DBUV_TO_DBM_OFFSET = 107  # 50 Ω receiver; hardware data stays in dBµV.
@@ -67,7 +77,7 @@ class FFMConfig:
     # 射频控制参数
     center_mhz: float = 2000.0
     span_khz: float = 320000.0
-    step_khz: float = 12.5
+    step_khz: float = FFM_MIN_STEP_KHZ[320]
     bandwidth_khz: float = 500.0
     ref_level_dbuv: float = FFM_DEFAULT_REFERENCE_DBM + RECEIVER_DBUV_TO_DBM_OFFSET
     level_span_db: float = FFM_DEFAULT_LEVEL_INTERVAL
@@ -103,8 +113,8 @@ class FFMConfig:
                 raise ValueError(f"{label}范围为 {low:g}～{high:g}")
         if self.span_khz not in tuple(mhz * 1000 for mhz in FFM_SPANS_MHZ):
             raise ValueError("频谱带宽仅支持 2、5、10、20、40、80、160、320 MHz")
-        if self.step_khz not in (12.5, 25, 50, 100, 200):
-            raise ValueError("频谱步进仅支持 12.5、25、50、100、200 kHz")
+        if self.step_khz not in ffm_steps_khz(self.span_khz):
+            raise ValueError(f"频谱步进不在 {self.span_khz / 1000:g} MHz 带宽的可选档位内")
         if self.span_khz > 0 and self.bandwidth_khz > self.span_khz:
             raise ValueError("解调带宽不能大于频谱带宽")
 
