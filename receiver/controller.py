@@ -375,6 +375,7 @@ class ReceiverController(QtCore.QObject):
             # Use the active subscription's socket and session for RESULT/ACK.
             worker = FPGARecognitionWorker(stream, config, self, spectrum_source="fpga_udp")
             stream.defer_detection = True
+            stream.confirm_narrow = config.manual_rf_targets is None
         else:
             # RF receiver mode still uses a dedicated FPGA control-only session.
             control = KudpSpectrumReceiver(config.board, config.listen, mask=1,
@@ -411,6 +412,7 @@ class ReceiverController(QtCore.QObject):
             self._stop_internal()
         elif self._fpga_udp is not None:
             self._fpga_udp.defer_detection = False
+            self._fpga_udp.confirm_narrow = False
             self.freeze_recognition_spectrum(False)
         elif not error:
             self.freeze_receiver_spectrum(False)

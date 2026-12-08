@@ -9,7 +9,8 @@ import threading
 import numpy as np
 from PyQt6 import QtCore
 
-from fpga_closed_loop import EnergyDetector, SYSTEM_SAMPLE_RATE_HZ, TargetFilter
+from fpga_closed_loop import (EnergyDetector, NARROW_CHANNELS, NARROW_DISPLAY_POINTS_PER_CHANNEL,
+                              SYSTEM_SAMPLE_RATE_HZ, TargetFilter)
 from recognition_pipeline import PacketRecognitionPipeline
 from recognition_store import RecognitionStore
 from . import ku115_targets as hardware
@@ -21,8 +22,10 @@ from .xdma_capture import (
 
 
 DEFAULT_NARROW_PEAK_DB = 10.0
-DEFAULT_CENTER_IGNORE_HZ = 300_000
-IQ_CAPTURE_TIMEOUT_S = 180.0
+IQ_CAPTURE_TIMEOUT_S = 1200.0
+# A reused lane can need two blocks before one is accepted. Bound the
+# estimated extra traffic caused by speed differences over that interval.
+MAX_BATCH_EXTRA_IQ_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -45,29 +48,51 @@ class ReceiverSpectrum:
     first_bin_hz: float
     bin_spacing_hz: float
     narrow_peak_db: float = DEFAULT_NARROW_PEAK_DB
-    center_ignore_hz: float = DEFAULT_CENTER_IGNORE_HZ
     spectrum_kind: str | None = None
+
+
+def _remove_repeated_subband_response(levels_db):
+    """Remove only the response shared by many channels, on an already stitched axis."""
+    bins = NARROW_DISPLAY_POINTS_PER_CHANNEL
+    half = bins // 2
+    # The Nyquist subband is split across the two ends of the panorama.
+    # Align the retained passbands only to learn their common response
+    # versus bin position; detections themselves keep the continuous RF axis.
+    channels = np.roll(levels_db, half).reshape(NARROW_CHANNELS, bins)
+    medians = np.median(channels, axis=1)
+    quiet = np.argsort(medians)[:NARROW_CHANNELS // 2]
+    profile = np.median(channels[quiet] - medians[quiet, None], axis=0)
+    # Use a smooth common shape, retaining sharp positive features only
+    # where the quiet-channel median itself shows a repeatable spur.
+    width = 17
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(profile, width//2, mode="edge"), width)
+    smooth = np.median(windows, axis=1)
+    response = np.maximum(smooth, profile - 1.5)
+    response -= np.median(response)
+    # Do not extrapolate a large gain correction in attenuated bins.
+    response = np.maximum(response, -6.0)
+    return levels_db - np.roll(np.tile(response, NARROW_CHANNELS), -half)
 
 
 def detect_receiver_spectrum(detector, frame, rf_center_hz):
     levels = np.asarray(frame.levels_db, dtype=np.float64)
     if levels.size < 2 or not np.all(np.isfinite(levels)):
         raise ValueError("接收机频谱含无效数据")
+    fine_bins = NARROW_CHANNELS * NARROW_DISPLAY_POINTS_PER_CHANNEL
+    stitched = (frame.spectrum_kind == "fine" and len(levels) == fine_bins
+                and frame.bin_spacing_hz == SYSTEM_SAMPLE_RATE_HZ / fine_bins
+                and abs(frame.first_bin_hz - rf_center_hz + SYSTEM_SAMPLE_RATE_HZ/2) < .5)
+    if stitched:
+        levels = _remove_repeated_subband_response(levels)
     power = 10 ** ((levels - levels.max()) / 10)
     bandwidth = frame.bin_spacing_hz * len(power)
     # The detector places bin 0 at center - bandwidth/2; SpectrumData's
     # frequency axis includes both endpoints, so N * spacing is deliberate.
     baseband_center = (frame.first_bin_hz - rf_center_hz) + bandwidth / 2
-    targets = detector.detect(power, baseband_center, bandwidth, "narrow", len(power),
-                              narrow_peak_gate=(hardware.NB_MAX_BW_HZ, frame.narrow_peak_db),
-                              receiver_profile=True)
-    if frame.center_ignore_hz <= 0:
-        return targets
-    # Exclude only narrow candidates fully contained in the DC guard. A
-    # signal crossing the guard's edge is not cut or narrowed.
-    return [target for target in targets
-            if target.bandwidth_hz > hardware.NB_MAX_BW_HZ
-            or abs(target.center_hz) + target.bandwidth_hz / 2 > frame.center_ignore_hz]
+    options = {"stitched_profile": True} if stitched else {}
+    return detector.detect(power, baseband_center, bandwidth, "narrow", len(power),
+                           narrow_peak_gate=(hardware.NB_MAX_BW_HZ, frame.narrow_peak_db),
+                           receiver_profile=True, **options)
 
 
 def classify_live_targets(targets, span_hz):
@@ -78,8 +103,45 @@ def classify_live_targets(targets, span_hz):
     )
 
 
+class _PendingLiveBatch:
+    def __init__(self):
+        self.ids = []
+        self.records = []
+        self.accepted = []
+        self.slots = {"narrow": 0, "wide": 0}
+        self.min_rate = self.total_rate = 0
+
+    def try_add(self, rate, identifier, record):
+        kind = record["target_type"]
+        limit = hardware.NB_MAX_TARGETS if kind == "narrow" else hardware.WB_MAX_TARGETS
+        if self.slots[kind] >= limit:
+            return False
+        min_rate = min(self.min_rate, rate) if self.records else rate
+        total_rate = self.total_rate + rate
+        count = len(self.records) + 1
+        # Equivalent to two IQ blocks times (sum of per-lane rates/slowest
+        # rate minus channel count). Compare integers; no rounded seconds.
+        # This estimates excess bytes over equal-rate capture, not its total.
+        extra_scaled = 2 * hardware.C2H_DEFAULT_BLOCK_BYTES * (total_rate - count * min_rate)
+        if extra_scaled > MAX_BATCH_EXTRA_IQ_BYTES * min_rate:
+            return False
+        proposed = record | {"sequence": self.slots[kind]}
+        accepted = hardware.predict_ddc_batch_plan([*self.records, proposed])["accepted"]
+        if len(accepted) != count:
+            return False
+        self.records.append(proposed)
+        self.ids.append(identifier)
+        self.accepted = accepted
+        self.slots[kind] += 1
+        self.min_rate, self.total_rate = min_rate, total_rate
+        return True
+
+    def payload(self):
+        return hardware.build_batch(self.records), tuple(zip(self.ids, self.accepted))
+
+
 def plan_live_batches(targets, bandwidth_filter):
-    """Group candidates that fit the board and have similar capture times."""
+    """Fill existing batches first, subject to board and estimated write limits."""
     rows = []
     candidates = []
     seen = set()
@@ -88,6 +150,8 @@ def plan_live_batches(targets, bandwidth_filter):
         key = (target.target_type, target.center_hz, target.bandwidth_hz)
         if not bandwidth_filter.allows(target):
             state = "超出识别范围"
+        elif target.target_type == "narrow" and target.bandwidth_hz < hardware.NB_MIN_BW_HZ:
+            state = f"硬件不支持：低于最小采集带宽 {hardware.NB_MIN_BW_HZ/1000:g} kHz，不下发"
         elif key in seen:
             state = "重复检测"
         else:
@@ -109,31 +173,16 @@ def plan_live_batches(targets, bandwidth_filter):
         rows.append((identifier, target, state))
 
     batches = []
-    records = []
-    ids = []
-    plan = None
-    slowest_rate = 0
-    slots = {"narrow": 0, "wide": 0}
     for rate, identifier, record in sorted(candidates):
-        kind = record["target_type"]
-        record["sequence"] = slots[kind]
-        prospective = hardware.predict_ddc_batch_plan([*records, record])
-        # Avoid writing many fast-lane frames while waiting for a slow lane.
-        if records and (rate > 2 * slowest_rate or len(prospective["accepted"]) != len(records) + 1):
-            batches.append((hardware.build_batch(records), tuple(zip(ids, plan["accepted"]))))
-            records, ids = [], []
-            slots = {"narrow": 0, "wide": 0}
-            record["sequence"] = 0
-            prospective = hardware.predict_ddc_batch_plan([record])
-        if not records:
-            slowest_rate = rate
-        records.append(record)
-        ids.append(identifier)
-        slots[kind] += 1
-        plan = prospective
-    if records:
-        batches.append((hardware.build_batch(records), tuple(zip(ids, plan["accepted"]))))
-    return rows, batches
+        for batch in batches:
+            if batch.try_add(rate, identifier, record):
+                break
+        else:
+            batch = _PendingLiveBatch()
+            if not batch.try_add(rate, identifier, record):
+                raise RuntimeError("单路任务未能通过批次规划")
+            batches.append(batch)
+    return rows, [batch.payload() for batch in batches]
 
 
 class FPGARecognitionWorker(QtCore.QObject):
@@ -247,7 +296,6 @@ class FPGARecognitionWorker(QtCore.QObject):
                                  spectrum_kind=frame.spectrum_kind if frame else None,
                                  task_mode=task_mode,
                                  narrow_peak_threshold_db=frame.narrow_peak_db if frame else None,
-                                 center_ignore_hz=frame.center_ignore_hz if frame else None,
                                  channel_type=entry["target_type"], channel_slot=entry["c2h_channel"],
                                  center_hz=center + entry["center_hz"], rf_center_hz=center,
                                  baseband_center_hz=entry["center_hz"], bandwidth_hz=entry["bandwidth_hz"]),

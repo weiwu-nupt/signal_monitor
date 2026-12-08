@@ -26,6 +26,7 @@ Get-ChildItem -LiteralPath (Join-Path $projectRoot 'receiver') -File |
     Where-Object { $_.Extension -in '.py', '.ini' -and $_.Name -ne 'file_replay.py' } |
     Copy-Item -Destination (Join-Path $staging 'receiver')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'receiver\assets') -Destination (Join-Path $staging 'receiver') -Recurse
+Copy-Item -LiteralPath (Join-Path $projectRoot 'webui') -Destination $staging -Recurse
 Copy-Item -LiteralPath (Join-Path $projectRoot 'rec_fifo_128ch') -Destination $staging
 
 $launcher = @'
@@ -42,6 +43,36 @@ exec python3 "$APP_DIR/main.py" "$@"
 This package contains the application and the supplied Linux x86-64
 `rec_fifo_128ch` executable. It excludes model weights, `data/`, recognition
 records, Python, drivers, and third-party libraries.
+
+## Browser edition (B/S)
+
+Run the service on the Linux host that has the receiver network, FPGA,
+XDMA, model files and database connection. Do not start the desktop edition
+while the browser edition is using the same hardware.
+
+1. Copy trusted model weights (for example, `best.pt`) to `models/` beside
+   `web_monitor.py`, or set `--model-dir` to an existing server directory.
+2. Configure the same receiver and PostgreSQL settings as the desktop edition.
+   The service reads `results/postgresql.json` or the
+   `SIGNAL_MONITOR_DATABASE_URL` environment variable. Keep credentials on the server.
+   Receiver addresses default to `receiver/MRConfig.ini` and can be overridden
+   with `--receiver-ip` and `--receiver-local-ip`.
+3. Run `sudo -v` in the Linux terminal for XDMA, then run
+   `python3 web_monitor.py` from the same terminal.
+4. Open `http://127.0.0.1:8765` on the Linux host and use the fixed local
+   password. The terminal does not display it. Connect a spectrum source,
+   apply frequency settings, then use the “信号识别” tab to start recognition.
+
+For LAN access, set `SIGNAL_MONITOR_WEB_TOKEN` to a strong, unique value of
+at least 16 non-space ASCII characters and start with
+`python3 web_monitor.py --listen 0.0.0.0`. Open `http://<Linux-IP>:8765`
+from a client browser. Plain HTTP is for a trusted LAN only; use a protected
+connection or an HTTPS reverse proxy for other networks. Always configure a
+strong password before forwarding or proxying the local service. Clients share one
+live task, but can browse historical records independently. See
+`python3 web_monitor.py --help` for network options.
+
+## Desktop edition (C/S)
 
 On the target Linux computer, where Python 3, PyQt6, NumPy, and pyqtgraph are
 already installed, run:
@@ -70,7 +101,7 @@ frequency and span in “监视任务”; this translates the baseband spectrum 
 absolute RF frequencies. This mode reuses the spectrum subscription for task
 commands and acknowledgements, including while the display is frozen.
 Both modes acquire IQ via XDMA and use the configured model and PostgreSQL.
-After the FPGA acknowledges each batch, the application waits up to 180
+After the FPGA acknowledges each batch, the application waits up to 1200
 seconds for its complete 4 MiB IQ frames. It proceeds as soon as they arrive.
 
 The model import also accepts V6 closed-set `best.pt` (TF224 input). Install
@@ -81,7 +112,12 @@ IQ record remains available for replay, including any short final remainder.
 
 Recognition defaults to automatic detection, repeated once per complete
 spectrum from the active input. FPGA UDP automatic recognition skips
-candidates wider than 62.5 MHz. “指定信号（循环）” repeatedly dispatches the same list of center
+candidates wider than 62.5 MHz. For a fine spectrum it waits for three distinct
+complete snapshots after each resume. It uses their per-bin median over the full
+409.6 MHz stitched spectrum, compensates the response shared by quiet subbands,
+then estimates the noise and detects signals across seams. The display and
+eligible target centres are limited to the monitoring span. Coarse spectrum and receiver
+detection are unchanged. “指定信号（循环）” repeatedly dispatches the same list of center
 frequencies and bandwidths in MHz until stopped, without automatic detection.
 Monitoring stays live while the fixed list runs. CSV imports
 use the header `center_mhz,bandwidth_mhz`. Targets must fit the configured RF
@@ -100,6 +136,11 @@ The history records the model filename and SHA-256 for each session.
 
 Each recognition session starts the recorder only once. It keeps running
 through batch and spectrum changes; the board is disabled between batches.
+Tasks fill compatible batches first, within the board's 126 narrow + 2 wide
+slots and hardware rate limits. Rate differences alone no longer split
+batches. A 512 MiB planning budget bounds estimated extra writes due to the
+rate difference while waiting for the slowest lane (up to two IQ blocks
+on a reused channel); it is not a runtime disk usage limit.
 The application uses one file per physical IQ frame, tracks file indices,
 and removes only its own completed temporary IQ files after use. A bounded
 tail from an already-disabled previous batch is excluded from recognition;
@@ -110,12 +151,14 @@ The application does not collect or save a sudo password.
 
 Use “显示识别标记” to show or hide the spectrum overlays without changing the
 signal list. Click an identified band to select its row in the signal list.
-“窄带门限” is the required peak level above the local noise floor for
-narrowband signals. It defaults to 10 dB. Live detection also checks nearby
-background bins and joins closely spaced narrow peaks only if most of the
-valley remains above the noise floor. “中心忽略 ±kHz” excludes narrowband
-signals fully inside the selected center-frequency guard (default ±300 kHz,
-0 disables it). “应用过滤” takes effect from the next spectrum.
+“检测门限” defaults to 10 dB above the estimated local background, not an
+absolute FFT level. On FPGA fine spectrum, occupied regions are grouped
+before the threshold check. The broadband gate compares matched upper-envelope
+statistics for the signal and local noise, so gaps in the median trace do
+not force the strongest inner patch to become a narrow task. Peaks inside a rejected broadband region are not
+reported as separate narrow signals. For receiver and FPGA coarse spectrum
+the configurable gate continues to apply to narrowband targets. “应用” sets
+both bandwidth limits and the threshold for the next recognition spectrum.
 '@ | Set-Content -LiteralPath (Join-Path $staging 'README.md') -NoNewline -Encoding utf8
 
 & python (Join-Path $PSScriptRoot 'build_linux_archive.py') $staging $temporaryArchive

@@ -249,7 +249,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
         self.getAxis("left").setTicks([[(reference - index * spacing, f"{reference - index * spacing:g}")
                                       for index in range(divisions + 1)]])
 
-    def update_spectrum(self, frequencies, values, *, render=True):
+    def update_spectrum(self, frequencies, values, *, render=True, use_raw=False):
         frequencies = np.ascontiguousarray(frequencies, dtype=np.float64)
         values = np.ascontiguousarray(values, dtype=np.float32)
         if frequencies.shape != values.shape:
@@ -258,7 +258,7 @@ class FFMSpectrumPlot(pg.PlotWidget):
             self.processor.reset()
         self.frequencies = frequencies
         self.values = values.copy()
-        self.display_values = self.processor.apply(values)
+        self.display_values = self.values if use_raw else self.processor.apply(values)
         if render:
             self.render_trace()
 

@@ -484,7 +484,7 @@ class EnergyDetector:
     def detect(self, power: np.ndarray, center_hz: float, bandwidth_hz: float, target_type: str,
                max_targets: int, stream_id: object = None, *,
                narrow_peak_gate: tuple[int, float] | None = None,
-               receiver_profile: bool = False) -> list[Target]:
+               receiver_profile: bool = False, stitched_profile: bool = False) -> list[Target]:
         """Measure occupied regions, with optional stricter live-receiver rules."""
         values = power.astype(np.float64)
         if stream_id is not None:
@@ -504,7 +504,8 @@ class EnergyDetector:
         return self._detect_occupied_regions(values, levels_db, noise_floor_db,
                                              snr_db, center_hz, bandwidth_hz,
                                              target_type, max_targets, narrow_peak_gate,
-                                             receiver_profile=receiver_profile)
+                                             receiver_profile=receiver_profile,
+                                             stitched_profile=stitched_profile)
 
     @staticmethod
     def _ordered_background(levels_db, usable, left, right, bin_hz):
@@ -540,7 +541,7 @@ class EnergyDetector:
         return grouped
 
     @staticmethod
-    def _fft_noise_background(envelope, bin_hz, snr_db):
+    def _fft_noise_background(envelope, bin_hz, snr_db, *, quiet_slack_db=None):
         """Interpolate the noise platform between quiet FFT blocks."""
         block_bins = max(16, round(1_000_000 / bin_hz))
         starts = np.arange(0, len(envelope), block_bins)
@@ -552,13 +553,14 @@ class EnergyDetector:
         drift = centers * bin_hz / 10_000_000
         from_left = np.minimum.accumulate(floors - drift) + drift
         from_right = np.minimum.accumulate((floors + drift)[::-1])[::-1] - drift
-        quiet = floors <= np.minimum(from_left, from_right) + snr_db / 2
+        slack = snr_db / 2 if quiet_slack_db is None else quiet_slack_db
+        quiet = floors <= np.minimum(from_left, from_right) + slack
         return np.interp(np.arange(len(envelope)), centers[quiet], floors[quiet])
 
     def _detect_occupied_regions(self, values, levels_db, noise_floor_db,
                                  snr_db, center_hz, bandwidth_hz,
                                  target_type, max_targets, narrow_peak_gate=None, *,
-                                 receiver_profile=False):
+                                 receiver_profile=False, stitched_profile=False):
         """Measure occupied intervals independently of DDC capture margins.
 
         Resolve broadband plateaus before narrow peaks. A robust envelope keeps
@@ -579,24 +581,63 @@ class EnergyDetector:
 
         # Median in dB rejects isolated strong carriers instead of smearing
         # their linear power across a nearby weak plateau.
-        window = min(101, max(3, int(round(100_000 / bin_hz)) | 1))
+        window = (min(257, max(3, int(round(200_000 / bin_hz)) | 1)) if stitched_profile
+                  else min(101, max(3, int(round(100_000 / bin_hz)) | 1)))
         windows = np.lib.stride_tricks.sliding_window_view(
             np.pad(levels_db, window // 2, mode='edge'), window)
         # NumPy copies a window block during median calculation. Bound that
         # scratch space for a full 524288-bin FPGA snapshot.
         block_rows = max(1, 2_000_000 // window)
         envelope = np.empty_like(levels_db)
+        upper_envelope = np.empty_like(levels_db) if stitched_profile else None
+        mid, upper = window//2, int(.80*(window-1))
         for start in range(0, len(envelope), block_rows):
             stop = min(start + block_rows, len(envelope))
-            envelope[start:stop] = np.median(windows[start:stop], axis=1)
+            if stitched_profile:
+                # The median can follow the gaps in a sparse/rippled wide
+                # signal. Also track the 80th percentile at the same fixed
+                # 200 kHz resolution, without using display pixel maxima.
+                ranks = np.partition(windows[start:stop], (mid, upper), axis=1)
+                envelope[start:stop] = ranks[:, mid]
+                upper_envelope[start:stop] = ranks[:, upper]
+            else:
+                envelope[start:stop] = np.median(windows[start:stop], axis=1)
         detection_floor_db = noise_floor_db
-        if self.track_fft_noise_floor:
+        if stitched_profile:
+            detection_floor_db = self._fft_noise_background(envelope, bin_hz, snr_db, quiet_slack_db=1.0)
+            upper_floor = self._fft_noise_background(upper_envelope, bin_hz, snr_db, quiet_slack_db=1.0)
+            upper_support = upper_envelope - upper_floor
+        elif self.track_fft_noise_floor:
             detection_floor_db = self._fft_noise_background(envelope, bin_hz, snr_db)
         broad = []
-        for left, right in intervals(envelope >= detection_floor_db + snr_db):
+        median_support = envelope - detection_floor_db
+        broad_support = median_support
+        if stitched_profile:
+            # Measure the whole occupied shape before testing its strength.
+            # A shallow dip within a raised envelope is not a second signal.
+            # Bridging is limited to short holes; genuine quiet gaps stay split.
+            broad_support = np.maximum(broad_support, upper_support)
+            regions = intervals(broad_support >= 1.5, int(50_000 / bin_hz))
+        else:
+            regions = intervals(broad_support >= snr_db)
+        for left, right in regions:
             if (right-left+1)*bin_hz < self.wide_min_bandwidth_hz:
                 continue
             segment = envelope[left:right+1]
+            if stitched_profile:
+                if np.mean(broad_support[left:right+1] >= 2.5) >= .45:
+                    # The upper envelope can extend a sharp step by part of
+                    # its window. Refine only the outer edges when there is
+                    # independent median support near them, not in the core.
+                    half = window//2
+                    start = np.flatnonzero(median_support[left:left+half+1] >= 1.5)
+                    stop = np.flatnonzero(median_support[right-half:right+1] >= 1.5)
+                    if start.size:
+                        left += int(start[0])
+                    if stop.size:
+                        right += int(stop[-1])-half
+                    broad.append((left, right))
+                continue
             edge_level = float(np.percentile(segment, 90)) - 26.0
             for start, stop in intervals(segment >= edge_level):
                 if (stop-start+1)*bin_hz >= self.wide_min_bandwidth_hz:
@@ -609,7 +650,9 @@ class EnergyDetector:
                 notch_limit = min(250_000, .05*min(prev_right-prev_left+1, right-left+1)*bin_hz)
                 level_difference = abs(float(np.median(envelope[prev_left:prev_right+1]))
                                        - float(np.median(envelope[left:right+1])))
-                if gap_hz <= notch_limit and level_difference <= 6.0:
+                valley = broad_support[prev_right+1:left]
+                raised_valley = not stitched_profile or not len(valley) or np.mean(valley >= .75) >= .75
+                if gap_hz <= notch_limit and level_difference <= 6.0 and raised_valley:
                     merged[-1] = (prev_left, right)
                     continue
             merged.append((left, right))
@@ -633,6 +676,18 @@ class EnergyDetector:
             active[occupied] = False
             if usable_training is not None:
                 usable_training[occupied] = False
+        if stitched_profile:
+            # Refer the gate to the upper noise population, not to the many
+            # low bins underneath it. Train only where the envelope is quiet.
+            training = np.abs(broad_support) <= 1.5
+            if usable_training is not None:
+                training &= usable_training
+            residuals = levels_db[training] - detection_floor_db[training]
+            ripple = max(0.0, float(np.percentile(residuals, 95))) if residuals.size else 0.0
+            gate_floor = detection_floor_db + ripple
+            supported_peaks = np.median(np.lib.stride_tricks.sliding_window_view(
+                np.pad(levels_db, 1, mode='edge'), 3), axis=1)
+            broad_regions = set(merged)
         narrow_components = []
         for left, right in intervals(active, int(np.ceil(self.merge_gap_hz / bin_hz))):
             if right - left + 1 < self.min_bins:
@@ -680,7 +735,21 @@ class EnergyDetector:
             width = (right-left+1)*bin_hz
             if narrow_peak_gate is not None:
                 max_narrow_hz, min_peak_db = narrow_peak_gate
-                if round(width) <= max_narrow_hz:
+                if stitched_profile:
+                    # Gate a grouped plateau once using its envelope. Peaks
+                    # inside a rejected plateau cannot become narrow tasks.
+                    if (left, right) in broad_regions:
+                        # Compare the same statistic on both sides of the
+                        # gate. A median signal envelope versus raw-bin P95
+                        # background used to over-penalize weak broad signals.
+                        # Require a raised portion of the group, not the
+                        # strongest frequency or a single processing window.
+                        margin = float(np.percentile(upper_support[left:right+1], 80))
+                    else:
+                        margin = (supported_peaks[left:right+1] - gate_floor[left:right+1]).max()
+                    if margin + 1e-8 < min_peak_db:
+                        continue
+                elif round(width) <= max_narrow_hz:
                     estimated_noise = local_noise[left:right+1]
                     if receiver_profile:
                         background = self._ordered_background(levels_db, usable_training, left, right, bin_hz)

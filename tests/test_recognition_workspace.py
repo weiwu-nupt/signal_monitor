@@ -36,7 +36,7 @@ class RecognitionWorkspaceTests(unittest.TestCase):
         self.assertEqual([(t.center_hz, t.bandwidth_hz, t.target_type) for t in targets],
                          [(100_075_000, 250_000, "narrow"), (120_000_000, 18_500_000, "wide")])
         rows, batches = plan_live_batches(targets, TargetFilter())
-        self.assertEqual(len(batches), 2)
+        self.assertEqual(len(batches), 1)
         self.assertEqual([state for _, _, state in rows], ["待下发", "待下发"])
         # Reject a signal whose center is in range but whose occupied band is not.
         with self.assertRaisesRegex(ValueError, "超出当前接收机频段"):

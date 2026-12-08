@@ -10,7 +10,7 @@ class RecognitionBandwidth(QtWidgets.QGroupBox):
     rateMultiplierChanged = QtCore.pyqtSignal(float)
 
     def __init__(self, parent=None, *, hardware=False):
-        super().__init__('识别信号带宽范围', parent)
+        super().__init__('识别筛选' if hardware else '识别信号带宽范围', parent)
         layout = QtWidgets.QVBoxLayout(self)
         row = QtWidgets.QGridLayout()
         self.minimum = QtWidgets.QLineEdit()
@@ -20,29 +20,18 @@ class RecognitionBandwidth(QtWidgets.QGroupBox):
             editor.setMaximumWidth(110)
             row.addWidget(QtWidgets.QLabel(label), index, 0)
             row.addWidget(editor, index, 1)
-        self.apply_button = QtWidgets.QPushButton('应用范围')
-        row.addWidget(self.apply_button, 0, 2, 2, 1)
+        self.apply_button = QtWidgets.QPushButton('应用' if hardware else '应用范围')
+        row.addWidget(self.apply_button, 0, 2, 3 if hardware else 2, 1)
         if hardware:
-            from .fpga_recognition import DEFAULT_CENTER_IGNORE_HZ, DEFAULT_NARROW_PEAK_DB
+            from .fpga_recognition import DEFAULT_NARROW_PEAK_DB
 
             self.narrow_peak_db = DEFAULT_NARROW_PEAK_DB
-            self.narrow_peak = NumberInput(4.0, 40.0, self.narrow_peak_db, name='窄带门限 (dB)', decimals=1)
+            self.narrow_peak = NumberInput(4.0, 40.0, self.narrow_peak_db, name='检测门限 (dB)', decimals=1)
             self.narrow_peak.setMaximumWidth(110)
-            row.addWidget(QtWidgets.QLabel('窄带门限 (dB)'), 2, 0)
+            row.addWidget(QtWidgets.QLabel('检测门限 (dB)'), 2, 0)
             row.addWidget(self.narrow_peak, 2, 1)
-            self.center_ignore_hz = DEFAULT_CENTER_IGNORE_HZ
-            self.center_ignore = NumberInput(0, 1000, self.center_ignore_hz / 1e3,
-                                             name='中心忽略半宽 (kHz)', decimals=1)
-            self.center_ignore.setMaximumWidth(110)
-            self.center_ignore.setToolTip('仅忽略完全落在中心频率 ± 此值内的窄带目标，填 0 关闭。')
-            row.addWidget(QtWidgets.QLabel('中心忽略 ±kHz'), 3, 0)
-            row.addWidget(self.center_ignore, 3, 1)
-            self.apply_detection_button = QtWidgets.QPushButton('应用过滤')
-            self.apply_detection_button.setToolTip('门限和中心忽略范围从下一帧生效。')
-            self.apply_detection_button.clicked.connect(self._apply_detection)
-            self.narrow_peak.returnPressed.connect(self._apply_detection)
-            self.center_ignore.returnPressed.connect(self._apply_detection)
-            row.addWidget(self.apply_detection_button, 2, 2, 2, 1)
+            for editor in (self.minimum, self.maximum, self.narrow_peak):
+                editor.returnPressed.connect(self.apply)
         layout.addLayout(row)
         rate_row = QtWidgets.QHBoxLayout()
         rate_label = QtWidgets.QLabel('IQ采样率 / 带宽')
@@ -78,22 +67,7 @@ class RecognitionBandwidth(QtWidgets.QGroupBox):
         capacity = ('窄带 6.25 kHz–5 MHz，最多 126 路；'
                     '宽带 >5 MHz 至 62.5 MHz，最多 2 路'
                     if self._hardware else '≤20 MHz 窄带 128 路，>20 MHz 宽带 2 路')
-        threshold = ''
-        if self._hardware:
-            guard = f'±{self.center_ignore_hz / 1e3:g} kHz' if self.center_ignore_hz else '关闭'
-            threshold = f'窄带门限：噪底 +{self.narrow_peak_db:g} dB；中心忽略：{guard}。\n'
-        self.summary.setText(f'{threshold}{limit}。{capacity}，超出分批。')
-
-    def _apply_detection(self):
-        try:
-            narrow_peak_db = self.narrow_peak.value()
-            center_ignore_hz = self.center_ignore.value() * 1e3
-        except ValueError as exc:
-            QtWidgets.QMessageBox.warning(self, '检测过滤参数无效', str(exc))
-            return
-        self.narrow_peak_db = narrow_peak_db
-        self.center_ignore_hz = center_ignore_hz
-        self._update_summary()
+        self.summary.setText(f'{limit}。{capacity}，超出分批。')
 
     def value(self):
         values = []
@@ -109,9 +83,14 @@ class RecognitionBandwidth(QtWidgets.QGroupBox):
 
     def apply(self):
         try:
-            self.current = self.value()
+            selected_filter = self.value()
+            if self._hardware:
+                peak = self.narrow_peak.value()
         except ValueError as exc:
-            QtWidgets.QMessageBox.warning(self, '识别带宽无效', str(exc))
+            QtWidgets.QMessageBox.warning(self, '识别筛选参数无效', str(exc))
             return
+        self.current = selected_filter
+        if self._hardware:
+            self.narrow_peak_db = peak
         self._update_summary()
         self.changed.emit(self.current)

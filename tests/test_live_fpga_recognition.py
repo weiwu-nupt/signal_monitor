@@ -9,15 +9,163 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fpga_closed_loop import IQ_BYTES, Target, TargetFilter
+from fpga_closed_loop import EnergyDetector, IQ_BYTES, Target, TargetFilter
 from receiver.fpga_recognition import (
     FPGARecognitionWorker, ReceiverSpectrum, classify_live_targets, detect_receiver_spectrum,
     plan_live_batches,
 )
 from receiver.xdma_capture import XdmaCapture, read_captured_iq
+from receiver.kudp_protocol import NB
+from receiver.kudp_receiver import FineSpectrumConfirmation, KudpSpectrum
 
 
 class LiveFPGARecognitionTests(unittest.TestCase):
+    def test_screenshot_targets_fit_in_one_batch_despite_rate_difference(self):
+        from receiver.ku115_targets import make_target, predict_ddc_batch_plan
+
+        specs = [(-137_625_000, 63_281), (-137_285_938, 71_094), (-135_795_703, 79_688), (45_965_234, 814_062)]
+        targets = [Target("narrow", i, center, bw, 0) for i, (center, bw) in enumerate(specs)]
+        plan = predict_ddc_batch_plan([make_target("narrow", i, center, bw, bw)
+                                       for i, (center, bw) in enumerate(specs)])
+        self.assertEqual(len(plan["accepted"]), 4)
+        _, batches = plan_live_batches(targets, TargetFilter())
+        self.assertEqual([[i for i, _ in lanes] for _, lanes in batches], [[1, 2, 3, 4]])
+        self.assertEqual([[entry["output_rate_hz"] for _, entry in lanes] for _, lanes in batches],
+                         [[253_124, 284_376, 318_752, 3_256_248]])
+
+    def test_planner_fills_126_narrow_and_two_wide_before_spilling(self):
+        targets = [Target("narrow", i, (i-63)*1_000_000, 680_000, 0) for i in range(127)]
+        targets.extend(Target("wide", i, 70_000_000+i*20_000_000, 6_000_000, 0) for i in range(3))
+        rows, batches = plan_live_batches(targets, TargetFilter())
+        self.assertTrue(all(state == "待下发" for _, _, state in rows))
+        self.assertEqual([len(lanes) for _, lanes in batches], [128, 2])
+        self.assertEqual({entry["c2h_channel"] for _, entry in batches[0][1]}, set(range(128)))
+        self.assertEqual([entry["c2h_channel"] for _, entry in batches[0][1] if entry["target_type"] == "wide"],
+                         [126, 127])
+
+    def test_planner_separates_extreme_write_pressure(self):
+        targets = [Target("narrow", 0, -20_000_000, 6_250, 0),
+                   Target("narrow", 1, 20_000_000, 814_062, 0)]
+        _, batches = plan_live_batches(targets, TargetFilter())
+        self.assertEqual([[i for i, _ in lanes] for _, lanes in batches], [[1], [2]])
+
+    def test_stitched_rippled_band_keeps_full_edges_or_no_fragment(self):
+        # Model a weak, uneven wideband region with a strong ~0.82 MHz patch
+        # inside it. A median-only envelope can miss the rest of the signal.
+        axis = np.arange(524288)*781.25 - 204.8e6
+        band = (axis >= 33.5e6) & (axis < 50e6)
+        patch = (axis >= 45.55e6) & (axis < 46.37e6)
+        noise = np.median(np.random.default_rng(42).exponential(1., (3, len(axis))), axis=0)
+        levels = 20 + 10*np.log10(noise) + .5*axis/100e6
+        levels[band] += 1.2 + .3*np.cos(2*np.pi*(axis[band]-33.5e6)/4e6)
+        levels[band & (np.arange(axis.size)%10 < 3)] += 8
+        levels[patch] += 4.8
+
+        def find(threshold):
+            frame = ReceiverSpectrum(1, levels, 2e9+axis[0], 781.25, threshold, "fine")
+            detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+            targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 2e9), 320e6)
+            return [target for target in targets if 31e6 < target.center_hz < 52e6]
+
+        target, = find(5.)
+        self.assertEqual(target.target_type, "wide")
+        self.assertAlmostEqual(target.center_hz, 41.75e6, delta=100_000)
+        self.assertAlmostEqual(target.bandwidth_hz, 16.5e6, delta=200_000)
+        self.assertEqual(find(10.), [])
+
+    def test_stitched_multi_peak_envelope_is_gated_once_as_one_signal(self):
+        # The signal has two peaks and a shallow dip, as in the field report.
+        axis = np.arange(524288)*781.25 - 204.8e6
+        first = (axis >= 33e6) & (axis < 40e6)
+        second = (axis >= 40.2e6) & (axis < 49e6)
+        valley = (axis >= 40e6) & (axis < 40.2e6)
+        inner_peaks = ((np.abs(axis-35e6) < 15_000) | (np.abs(axis-45e6) < 14_000))
+
+        def detect(height, valley_height, with_inner_peaks=False):
+            # Absolute FFT levels exceed 10 dB everywhere; the gate uses the
+            # rise over background of the measured signal, not the y value.
+            levels = np.full(len(axis), 20.)
+            levels[first | second] += height
+            levels[valley] += valley_height
+            if with_inner_peaks:
+                levels[inner_peaks] += 22.
+            frame = ReceiverSpectrum(1, levels, 2e9+axis[0], 781.25, 10., "fine")
+            detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+            targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 2e9), 320e6)
+            return targets, plan_live_batches(targets, TargetFilter())[1]
+
+        self.assertEqual(detect(6., 2.1, True), ([], []))
+        self.assertFalse(detect(9.9, 2.1)[0])
+        targets, batches = detect(10., 2.1, True)
+        target, = targets
+        self.assertEqual(target.target_type, "wide")
+        self.assertAlmostEqual(target.center_hz, 41e6, delta=2000)
+        self.assertAlmostEqual(target.bandwidth_hz, 16e6, delta=2000)
+        self.assertEqual(sum(len(lanes) for _, lanes in batches), 1)
+        self.assertEqual(len(detect(12., 0.)[0]), 2)
+
+    def test_stitched_detection_rejects_repeating_hardware_shape_and_keeps_seam_signals(self):
+        step = 781.25
+        axis = np.arange(524288)*step-204.8e6
+        phase = (np.arange(axis.size)+4096) % 8192
+        # Reproducible rise at each crossover and a stable per-channel spur.
+        levels = 19. + np.interp(phase, [0, 60, 160, 8000, 8140, 8191], [5, 5, 0, 0, 5, 5])
+        levels[(phase >= 1350) & (phase < 1372)] += 22
+        levels += np.random.default_rng(73).normal(0, .18, size=len(axis))
+        seam = 9.6e6
+        wide_low, wide_high = 155.6e6, 163.6e6  # center inside the 320 MHz view
+        levels[np.abs(axis-seam) < 12_500] += 19
+        levels[(axis >= wide_low) & (axis < wide_high)] += 16
+        rf = 2e9
+        frame = ReceiverSpectrum(4, levels, rf+axis[0], step, spectrum_kind="fine")
+        targets = classify_live_targets(detect_receiver_spectrum(
+            EnergyDetector(smoothing=0, track_fft_noise_floor=True), frame, rf), 320e6)
+        narrow = [t for t in targets if t.target_type == "narrow"]
+        wide = [t for t in targets if t.target_type == "wide"]
+        tone, = narrow
+        band, = wide
+        self.assertAlmostEqual(tone.center_hz, seam, delta=step)
+        self.assertGreater(tone.bandwidth_hz, 20_000)
+        self.assertAlmostEqual(band.center_hz, (wide_low+wide_high)/2, delta=step)
+        self.assertAlmostEqual(band.bandwidth_hz, wide_high-wide_low, delta=2*step)
+
+    def test_fine_three_frame_confirmation_reduces_false_ddc_tasks(self):
+        # Same 320 MHz view and 781.25 Hz bins as the field report.
+        axis = np.arange(409600)*781.25 + 3.84e9
+        noise = np.random.default_rng(19402).exponential(100., (3, len(axis)))
+        weak = 41_018
+        strong = 145_819
+        transient = 260_121
+        wide = slice(325_000, 340_000)
+
+        def find(levels):
+            frame = ReceiverSpectrum(3, levels, axis[0], 781.25, spectrum_kind="fine")
+            detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+            return classify_live_targets(detect_receiver_spectrum(detector, frame, 4e9), 320e6)
+
+        def confirm(power):
+            monitor = FineSpectrumConfirmation()
+            for i, levels in enumerate(10*np.log10(power), 1):
+                frame = monitor.add(1, KudpSpectrum(NB, i, axis, levels, ()))
+            return frame.confirmed_levels_db
+
+        self.assertGreater(len(find(10*np.log10(noise[-1]))), 100)
+        self.assertEqual(find(confirm(noise)), [])
+        signals = noise.copy()
+        signals[:, weak:weak+16] = 300.  # only ~6 dB above the local median
+        signals[:2, strong:strong+20] = 2500.  # persistent in two of three frames
+        signals[-1, transient:transient+20] = 100_000.
+        signals[:, wide] *= 7
+        self.assertTrue(any(abs(t.center_hz-(axis[transient]-4e9)) < 30_000
+                            for t in find(10*np.log10(signals[-1]))))
+        targets = find(confirm(signals))
+        lanes = [(kind, target.center_hz) for _, target, kind in plan_live_batches(targets, TargetFilter())[0]]
+        self.assertFalse(any(abs(t.center_hz-(axis[transient]-4e9)) < 30_000 or
+                             abs(t.center_hz-(axis[weak]-4e9)) < 30_000 for t in targets))
+        self.assertTrue(any(state == "待下发" and abs(center-(axis[strong]-4e9)) < 30_000
+                            for state, center in lanes))
+        self.assertTrue(any(t.target_type == "wide" for t in targets))
+
     def test_classification_and_hardware_channels_across_five_mhz_boundary(self):
         targets = classify_live_targets([
             Target("narrow", 0, 40_000_000, 5_000_001, 0),
@@ -126,7 +274,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                     worker._collect_batch(b"batch", [(1, dict(frame_seconds=1, c2h_channel=8,
                                                               output_rate_hz=4_000_000))], capture)
                 capture.wait_for_frames.assert_called_once_with(
-                    {8}, 180.0, after={}, skip_first=set(), retired_channels=set())
+                    {8}, 1200.0, after={}, skip_first=set(), retired_channels=set())
                 capture.close.assert_not_called()
             self.assertEqual(sequence, ["ready", worker._empty_batch, b"batch",
                                         worker._empty_batch, "stop"])
@@ -198,8 +346,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 capture.start.assert_called_once()
                 capture.close.assert_called_once()
                 detector.assert_called_once_with(smoothing=0, track_fft_noise_floor=True)
-                self.assertEqual(capture.wait_for_frames.call_count, 6)
-                self.assertTrue(all(call.args[1] == 180.0 for call in capture.wait_for_frames.call_args_list))
+                self.assertEqual(capture.wait_for_frames.call_count, 4)
+                self.assertTrue(all(call.args[1] == 1200.0 for call in capture.wait_for_frames.call_args_list))
                 self.assertEqual([target.bandwidth_hz for _, target, _ in rows],
                                  [62_500_000, 5_000_000, 5_000_001, 100_000] * 2)
                 detected_power, detected_center, detected_span, kind, points = (
@@ -209,9 +357,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 self.assertEqual(detector.return_value.detect.call_args.kwargs,
                                  {"narrow_peak_gate": (5_000_000, 10.0), "receiver_profile": True})
                 self.assertEqual(errors, [""])
-                self.assertEqual(order, ["collect", ("infer", 400_000), "collect",
-                                         ("infer", 12_800_000), ("infer", 20_000_000),
-                                         "collect", ("infer", 204_800_000), "done"] * 2)
+                self.assertEqual(order, ["collect", ("infer", 400_000), ("infer", 12_800_000),
+                                         "collect", ("infer", 20_000_000), ("infer", 204_800_000), "done"] * 2)
                 saved = [call.args[2] for call in store.return_value.save.call_args_list]
                 self.assertEqual(store.return_value.start_session.call_args.args[2]["spectrum_source"], "fpga_udp")
                 self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"] * 4 + ["fine"] * 4)
@@ -396,25 +543,21 @@ class LiveFPGARecognitionTests(unittest.TestCase):
         self.assertEqual([(t.center_hz, t.bandwidth_hz, t.target_type) for t in targets],
                          [(-11_181_250, 100_000, "narrow"), (6_493_750, 8_000_000, "wide")])
 
-    def test_center_guard_suppresses_only_contained_narrow_targets(self):
+    def test_rf_center_is_not_excluded_from_detection(self):
         from fpga_closed_loop import EnergyDetector
 
         levels = np.zeros(3201)
-        levels[1599:1602] = 40.0  # A strong DC spur survives the ordinary dB gate.
-        levels[1623:1628] = 18.0  # A real narrow signal a few hundred kHz away.
+        levels[1599:1602] = 40.0
+        levels[1623:1628] = 18.0
         detector = EnergyDetector(smoothing=0)
-        def detect(guard):
-            frame = ReceiverSpectrum(1, levels, 1.98e9, 12_500, center_ignore_hz=guard)
+        def detect():
+            frame = ReceiverSpectrum(1, levels, 1.98e9, 12_500)
             return classify_live_targets(detect_receiver_spectrum(detector, frame, 2e9), 40e6)
 
-        self.assertEqual([t.center_hz for t in detect(0)], [0, 312_500])
-        self.assertEqual([t.center_hz for t in detect(100_000)], [312_500])
-        self.assertEqual([t.center_hz for t in detect(320_000)], [312_500])  # overlaps the guard edge
+        self.assertEqual([t.center_hz for t in detect()], [0, 312_500])
         levels.fill(0)
         levels[1300:1901] = 20
-        without_guard = detect(0)
-        self.assertEqual([t.target_type for t in without_guard], ["wide"])
-        self.assertEqual(detect(100_000), without_guard)
+        self.assertEqual([t.target_type for t in detect()], ["wide"])
 
     def test_sudo_password_failure_explains_terminal_authentication(self):
         capture = XdmaCapture("rec_fifo_128ch", ".", None, True, threading.Event())

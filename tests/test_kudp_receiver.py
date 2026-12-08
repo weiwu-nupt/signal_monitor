@@ -13,7 +13,7 @@ from receiver.kudp_protocol import (ACK, ACK_APPLIED, ACK_BODY, ACK_BUSY, NB, NB
                                     RESULT, SUBSCRIBE, WB, WB_BYTES,
                                     SpectrumReassembler, SpectrumSnapshot,
                                     decode_datagram, fragment_message)
-from receiver.kudp_receiver import KudpSpectrumReceiver, decode_spectrum
+from receiver.kudp_receiver import FineSpectrumConfirmation, KudpSpectrum, KudpSpectrumReceiver, decode_spectrum
 
 
 def spectrum_packet(kind, channel=0):
@@ -39,6 +39,27 @@ def spectrum_packet(kind, channel=0):
 
 
 class KudpTests(unittest.TestCase):
+    def test_fine_confirmation_uses_distinct_frames_and_resets_on_stream_changes(self):
+        history = FineSpectrumConfirmation()
+        axis = np.arange(3)
+
+        def add(identifier, levels, generation=1, suppress=False, kind=NB, frequencies=axis):
+            return history.add(generation, KudpSpectrum(kind, identifier, frequencies,
+                                                       np.array(levels, dtype=np.float32), (), suppress))
+
+        self.assertEqual(add(0xFFFFFFFF, [60, 0, 15]).confirmation_count, 1)
+        self.assertEqual(add(0xFFFFFFFF, [60, 0, 15]).confirmation_count, 1)  # duplicate
+        self.assertEqual(add(0, [0, 56, 15]).confirmation_count, 2)  # u32 wrap
+        self.assertIsNone(add(1, [0, 0, 0], kind=WB).confirmed_levels_db)
+        confirmed = add(1, [0, 0, 25])
+        np.testing.assert_array_equal(confirmed.confirmed_levels_db, [0, 0, 15])
+        np.testing.assert_array_equal(confirmed.levels_db, [0, 0, 25])
+        for result in (add(2, [0, 0, 0], generation=2),
+                       add(3, [0, 0, 0], generation=2, suppress=True),
+                       add(4, [0, 0, 0], generation=2, suppress=True, frequencies=axis+1)):
+            self.assertIsNone(result.confirmed_levels_db)
+            self.assertEqual(result.confirmation_count, 1)
+
     def test_live_control_joins_the_session_before_clearing_targets(self):
         from receiver.ku115_targets import build_batch, canonical_empty_target
 

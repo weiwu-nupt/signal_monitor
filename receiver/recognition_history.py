@@ -59,8 +59,8 @@ def query_history_page(store, *, start=None, end=None, low_hz=None, high_hz=None
         ORDER BY page.id DESC""", (*values, limit))
 
 
-def export_iq_wav(path, iq, rate):
-    """Atomically save an unchanged SC16 IQ packet as stereo PCM WAVE."""
+def iq_wav_bytes(iq, rate):
+    """Encode an unchanged SC16 IQ packet as stereo PCM WAVE."""
     iq = np.asarray(iq)
     if (iq.ndim != 2 or iq.shape[1] != 2 or len(iq) == 0
             or iq.dtype.kind != "i" or iq.dtype.itemsize != 2 or rate <= 0):
@@ -69,7 +69,12 @@ def export_iq_wav(path, iq, rate):
         with wave.open(data, "wb") as wav:
             wav.setparams((2, 2, int(rate), 0, "NONE", "not compressed"))
             wav.writeframes(np.ascontiguousarray(iq, dtype="<i2").tobytes())
-        payload = data.getvalue()
+        return data.getvalue()
+
+
+def export_iq_wav(path, iq, rate):
+    """Atomically save an unchanged SC16 IQ packet as stereo PCM WAVE."""
+    payload = iq_wav_bytes(iq, rate)
     file = QtCore.QSaveFile(str(path))
     if not file.open(QtCore.QIODeviceBase.OpenModeFlag.WriteOnly):
         raise OSError(file.errorString())

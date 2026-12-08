@@ -166,19 +166,21 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(page.fpga_table.item(0, 3).foreground().color().name(), "#44bfff")
             self.assertEqual(page.fpga_table.item(1, 3).foreground().color().name(), "#ffa64d")
             page.recognition_bandwidth.narrow_peak.setValue(11.5)
-            page.recognition_bandwidth.center_ignore.setValue(80.0)
-            page.recognition_bandwidth.apply_detection_button.click()
+            page.recognition_bandwidth.minimum.setText("0.02")
+            page.recognition_bandwidth.maximum.setText("10")
+            page.recognition_bandwidth.apply_button.click()
             self.assertEqual(jobs[0][0].narrow_peak_db, 10.0)
-            self.assertEqual(jobs[0][0].center_ignore_hz, 300_000)
+            self.assertIsNone(jobs[0][3].bandwidth_min_hz)
             page._on_fpga_round_done()
             freeze.assert_called_with(False)
             page._on_spectrum(second)
             self.assertEqual(len(jobs), 2)
-            frame, rf_center, span, _ = jobs[1]
+            frame, rf_center, span, bandwidth_filter = jobs[1]
             self.assertEqual((frame.message_id, frame.first_bin_hz, frame.bin_spacing_hz, rf_center, span),
                              (2, 1.84e9, 160e6, 2e9, 320e6))
             self.assertEqual(frame.narrow_peak_db, 11.5)
-            self.assertEqual(frame.center_ignore_hz, 80_000)
+            self.assertEqual((bandwidth_filter.bandwidth_min_hz, bandwidth_filter.bandwidth_max_hz),
+                             (20_000, 10_000_000))
             self.assertEqual(page.fpga_table.rowCount(), 0)
             np.testing.assert_equal(page.spectrum.values, second.levels_db - 107)
 
@@ -218,9 +220,22 @@ class WindowTests(unittest.TestCase):
 
             page._on_fpga_round_done()
             stream.freeze_spectra.assert_called_with(False)
-            page._on_fpga_spectrum(KudpSpectrum(NB, 37, offsets, levels + 5, ()))
-            self.assertEqual([job[0].message_id for job in jobs], [35, 37])
+            page.trace_mode.setCurrentText("平均")
+            fine_axis = np.arange(524288)*781.25-204.8e6
+            fine_levels = np.full(len(fine_axis), 5.)
+            for number in (37, 38):
+                page._on_fpga_spectrum(KudpSpectrum(NB, number, fine_axis, fine_levels, (),
+                                                    confirmation_count=number-36))
+                self.assertFalse(page._live_busy)
+                self.assertEqual(len(jobs), 1)
+            page._on_fpga_spectrum(KudpSpectrum(NB, 39, fine_axis, fine_levels+15, (),
+                                                confirmation_count=3, confirmed_levels_db=fine_levels))
+            self.assertEqual([job[0].message_id for job in jobs], [35, 39])
             self.assertEqual(jobs[1][0].spectrum_kind, "fine")
+            self.assertEqual(jobs[1][0].first_bin_hz, 750e6 - 204.8e6)
+            np.testing.assert_equal(jobs[1][0].levels_db, fine_levels)
+            a, b = np.searchsorted(fine_axis, [-160e6, 160e6])
+            np.testing.assert_equal(page.spectrum.display_values, fine_levels[a:b])
         finally:
             page._live_worker = None
             page.controller._fpga_udp = None
@@ -243,10 +258,12 @@ class WindowTests(unittest.TestCase):
             self.assertIs(worker.stream, stream)
             self.assertEqual(worker.spectrum_source, "fpga_udp")
             self.assertTrue(stream.defer_detection)
+            self.assertTrue(stream.confirm_narrow)
             worker.stopped.emit("mock recognition error")
             stream.close.assert_not_called()
             stream.freeze_spectra.assert_called_once_with(False)
             self.assertFalse(stream.defer_detection)
+            self.assertFalse(stream.confirm_narrow)
             self.assertTrue(controller.fpga_udp_active)
             self.assertFalse(controller.fpga_recognizing)
 
@@ -295,6 +312,8 @@ class WindowTests(unittest.TestCase):
         control = self.page.recognition_bandwidth
         self.assertTrue(control.rate_multiplier.isHidden())
         self.assertTrue(control.summary.isHidden())
+        self.assertEqual([button.text() for button in control.findChildren(QtWidgets.QPushButton)], ["应用"])
+        self.assertFalse(any("中心忽略" in label.text() for label in control.findChildren(QtWidgets.QLabel)))
         text = control.summary.text()
         for expected in ("6.25 kHz–5 MHz", ">5 MHz 至 62.5 MHz", "126 路", "2 路"):
             self.assertIn(expected, text)

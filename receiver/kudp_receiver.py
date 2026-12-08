@@ -1,5 +1,6 @@
 """Live FPGA spectrum over KUDP1. One socket owns the board's PC port."""
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from queue import Empty, Queue
 import secrets
 import select
@@ -15,13 +16,14 @@ from fpga_closed_loop import (EnergyDetector, NarrowSpectrumAssembler,
                               parse_wide_packet)
 from .kudp_protocol import (ACK, ACK_APPLIED, ACK_BODY, ACK_BUSY, ACK_PROTOCOL_ERROR,
                             HEADER_BYTES, NB, RESULT, WB,
-                            ProtocolError, SpectrumReassembler, decode_datagram,
+                            ProtocolError, SpectrumReassembler, decode_datagram, newer_u32,
                             fragment_message, subscription_datagram)
 
 
 STREAM_MASKS = {WB: 1, NB: 2}
 LEASE_INTERVAL_S = .2
 NARROW_FRESH_S = 1.0
+FINE_CONFIRMATION_FRAMES = 3
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,39 @@ class KudpSpectrum:
     narrow_dc_filter: bool = False
     dc_spurs_removed: int = 0
     power: np.ndarray | None = None
+    confirmed_levels_db: np.ndarray | None = None
+    confirmation_count: int = 0
+
+
+class FineSpectrumConfirmation:
+    """Confirm peaks across distinct snapshots, not fragments or display updates."""
+
+    def __init__(self):
+        self.frames = deque(maxlen=FINE_CONFIRMATION_FRAMES)
+        self.key = self.last_id = self.axis = None
+
+    def reset(self):
+        self.frames.clear()
+        self.key = self.last_id = self.axis = None
+
+    def add(self, generation, frame):
+        if frame.kind != NB:
+            return frame
+        key = generation, frame.narrow_dc_filter
+        if self.key != key or not np.array_equal(self.axis, frame.frequencies_hz):
+            self.reset()
+            self.key, self.axis = key, frame.frequencies_hz
+        if self.last_id is not None and not newer_u32(frame.message_id, self.last_id):
+            return replace(frame, confirmation_count=min(len(self.frames), FINE_CONFIRMATION_FRAMES - 1))
+        self.last_id = frame.message_id
+        self.frames.append(frame.levels_db)
+        count = len(self.frames)
+        confirmed = None
+        if count == FINE_CONFIRMATION_FRAMES:
+            # The median in dB equals the dB of the median linear power.
+            # It rejects a large peak appearing only once in the window.
+            confirmed = np.median(np.stack(self.frames), axis=0, overwrite_input=True)
+        return replace(frame, confirmation_count=count, confirmed_levels_db=confirmed)
 
 
 def _suppress_narrow_dc_comb(power):
@@ -100,6 +135,7 @@ class KudpSpectrumReceiver:
         self._lease_confirmed = threading.Event()
         self.suppress_narrow_dc = False
         self.defer_detection = False
+        self.confirm_narrow = False
         self.error = None
         self._stop = threading.Event()
         self._frame_gate = (0, False)
@@ -213,6 +249,7 @@ class KudpSpectrumReceiver:
 
     def _decode(self):
         detector = EnergyDetector(smoothing=0)
+        confirmation = FineSpectrumConfirmation()
         while not self._stop.is_set():
             try:
                 generation, snapshot = self._snapshots.get(timeout=.1)
@@ -223,6 +260,10 @@ class KudpSpectrumReceiver:
             try:
                 frame = decode_spectrum(snapshot, None if self.defer_detection else detector,
                                         suppress_narrow_dc=self.suppress_narrow_dc)
+                if self.confirm_narrow:
+                    frame = confirmation.add(generation, frame)
+                else:
+                    confirmation.reset()
             except (RuntimeError, ValueError) as error:
                 self.error = error
                 self._stop.set()

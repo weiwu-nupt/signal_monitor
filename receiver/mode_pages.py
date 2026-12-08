@@ -503,8 +503,8 @@ class FFMPage(_BasePage):
         from .fpga_recognition import ReceiverSpectrum
 
         frame = ReceiverSpectrum(message_id, levels, axis[0], (axis[-1] - axis[0]) / (len(axis) - 1),
-                                 self.recognition_bandwidth.narrow_peak_db,
-                                 self.recognition_bandwidth.center_ignore_hz, kind)
+                                 narrow_peak_db=self.recognition_bandwidth.narrow_peak_db,
+                                 spectrum_kind=kind)
         self._set_recognition_status(f"{source}频谱 #{message_id} 已冻结")
         self._live_worker.submit(frame, *self._configured_band, self.controller.recognition_filter)
 
@@ -594,8 +594,19 @@ class FFMPage(_BasePage):
         left, right = frame.frequencies_hz.searchsorted([-span / 2, span / 2])
         if right - left < 2:
             return
-        levels = frame.levels_db[left:right]
-        start_round = self._freeze_auto_frame()
+        from .kudp_receiver import FINE_CONFIRMATION_FRAMES
+
+        auto = self._live_worker is not None and not self._manual_run and not self._live_worker.cancelled.is_set()
+        fine_auto = auto and frame.kind == NB
+        confirmed = frame.confirmed_levels_db if fine_auto else None
+        warming = fine_auto and confirmed is None
+        start_round = not warming and self._freeze_auto_frame()
+        levels = (confirmed if start_round and confirmed is not None else frame.levels_db)[left:right]
+        if warming:
+            if self._fpga_regions:
+                self._clear_fpga_candidates()
+            self._set_recognition_status(
+                f"细谱确认 {frame.confirmation_count}/{FINE_CONFIRMATION_FRAMES} 帧，等待下一帧")
         trace = (frame.kind, frame.narrow_dc_filter)
         if trace != self._last_fpga_trace:
             self.spectrum.clear_trace()
@@ -606,7 +617,8 @@ class FFMPage(_BasePage):
         # baseband zero on the absolute RF axis for both spectrum types.
         self.spectrum.set_pixel_peak_trace(frame.kind == NB)
         rf_axis_hz = rf_center_hz + frame.frequencies_hz[left:right]
-        self.spectrum.update_spectrum(rf_axis_hz, levels, render=False)
+        self.spectrum.update_spectrum(rf_axis_hz, levels, render=False,
+                                      use_raw=start_round and confirmed is not None)
         now = QtCore.QDateTime.currentMSecsSinceEpoch()
         if not start_round and now - self._last_ffm_update_ms < self._refresh_ms:
             return
@@ -623,12 +635,16 @@ class FFMPage(_BasePage):
         elif frame.kind == NB:
             dc_status = ' · 原始功率'
         spacing = frame.frequencies_hz[1] - frame.frequencies_hz[0]
+        confirmation_status = ("\n检测：整帧拼接谱估计底噪（3 帧中位数）"
+                               if start_round and confirmed is not None else "")
         self.fpga_stream_info.setText(
             f'FPGA UDP {kind} #{frame.message_id}\n'
-            f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}' +
+            f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}{confirmation_status}' +
             (f'\n预览检测 {len(targets)} 路 · 符合带宽 {selected} 路' if self._live_worker is None else ""))
         if start_round:
-            self._submit_auto_frame(frame.message_id, levels, rf_axis_hz, "FPGA UDP ",
+            detection_levels = confirmed if confirmed is not None else levels
+            detection_axis = rf_center_hz + frame.frequencies_hz if confirmed is not None else rf_axis_hz
+            self._submit_auto_frame(frame.message_id, detection_levels, detection_axis, "FPGA UDP ",
                                     kind="fine" if frame.kind == NB else "coarse")
 
     def _trace_mode_changed(self, mode):
