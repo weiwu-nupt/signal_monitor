@@ -46,12 +46,12 @@ class PostgreSQLSettingsDialog(QtWidgets.QDialog):
 
     def test_connection(self):
         try:
-            store = RecognitionStore(postgres_url(self.values()))
+            store = RecognitionStore(postgres_url(self.values()), read_only=True)
             store.close()
         except Exception as exc:
             self.status.setText(f'连接失败：{exc}')
         else:
-            self.status.setText('连接成功，识别表结构已准备完成。')
+            self.status.setText('连接成功。开始识别时会检查数据盘和数据库目录。')
 
     def save(self):
         try:

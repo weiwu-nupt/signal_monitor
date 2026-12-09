@@ -44,6 +44,27 @@ This package contains the application and the supplied Linux x86-64
 `rec_fifo_128ch` executable. It excludes model weights, `data/`, recognition
 records, Python, drivers, and third-party libraries.
 
+## Dedicated data disk (both editions)
+
+Mount the dedicated 16 TB disk at `/mnt/signal-data`, or set
+`SIGNAL_MONITOR_DATA_ROOT` to its actual absolute mount point. The path must
+be a mounted local block filesystem separate from the system-root filesystem,
+not just a directory. Use a mount path without spaces. Verify the mount with
+`findmnt --mountpoint /mnt/signal-data` before preparing its directories.
+Provide a writable `xdma/` subdirectory for the user running Signal Monitor.
+Temporary IQ files live in per-session directories under `xdma/`; there is
+no fallback to `/tmp`.
+
+Recognition records and historical IQ are stored in PostgreSQL. Configure
+the local PostgreSQL instance's data directory, WAL and any custom
+tablespaces on that same disk. Recognition checks those locations before it
+creates tables or saves IQ; it stops if storage cannot be verified. The
+check uses read-only `sudo -n stat` if PGDATA permissions require it.
+Do not change PGDATA permissions to make the check pass. The application
+does not move existing data, format disks, or change mount settings.
+Back up and migrate an existing database separately, keeping its original
+data and configuration until the destination has been verified.
+
 ## Browser edition (B/S)
 
 Run the service on the Linux host that has the receiver network, FPGA,
@@ -90,7 +111,7 @@ remembers its path. You can also separately place the weights at
 `models/best_resnet_openset.pth` under the application directory for automatic
 selection. Recognition starts directly with fixed settings: commands to
 `192.168.5.20:1234`, ACKs from that port and listened for on `0.0.0.0:8080`,
-and temporary IQ under `/tmp`. The bundled `rec_fifo_128ch` always runs in
+and temporary IQ under the configured data disk. The bundled `rec_fifo_128ch` always runs in
 P2P mode (1) with `sudo -n`. It needs the board driver, `libQT_Board.so.2`, `libgdrapi.so.2`,
 and the CUDA 12 runtime installed on the server. Stop other
 FPGA UDP clients and XDMA recorders before starting. In receiver mode,

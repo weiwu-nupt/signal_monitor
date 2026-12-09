@@ -391,7 +391,8 @@ class WindowTests(unittest.TestCase):
                         config = create.call_args.args[0]
                         self.assertEqual(config.checkpoint, model.resolve())
                         self.assertEqual(config.recorder, BUNDLED_RECORDER)
-                        self.assertEqual(config.scratch, Path("/tmp"))
+                        from storage_layout import configured_data_root
+                        self.assertEqual(config.data_root, configured_data_root())
                         self.assertEqual(config.capture_mode, 1)
                         self.assertTrue(config.sudo)
                         self.assertEqual(config.board, ("192.168.5.20", 1234))

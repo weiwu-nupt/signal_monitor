@@ -1,6 +1,6 @@
 """Completion-driven live KU115 recognition using UDP control and XDMA IQ."""
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 import tempfile
@@ -13,6 +13,7 @@ from fpga_closed_loop import (EnergyDetector, NARROW_CHANNELS, NARROW_DISPLAY_PO
                               SYSTEM_SAMPLE_RATE_HZ, TargetFilter)
 from recognition_pipeline import PacketRecognitionPipeline
 from recognition_store import RecognitionStore
+from storage_layout import DataVolume, configured_data_root
 from . import ku115_targets as hardware
 from .manual_targets import baseband_targets
 from .xdma_capture import (
@@ -32,7 +33,7 @@ MAX_BATCH_EXTRA_IQ_BYTES = 512 * 1024 * 1024
 class FPGARecognitionConfig:
     checkpoint: Path
     recorder: Path = BUNDLED_RECORDER
-    scratch: Path = Path("/tmp")
+    data_root: Path = field(default_factory=configured_data_root)
     capture_mode: int | None = DEFAULT_BUNDLED_CAPTURE_MODE
     sudo: bool = True
     board: tuple[str, int] = ("192.168.5.20", 1234)
@@ -214,7 +215,8 @@ class FPGARecognitionWorker(QtCore.QObject):
         resources = ExitStack()
         error = ""
         try:
-            validate_capture_environment(self.config.recorder, self.config.scratch, self.config.sudo)
+            data_volume = DataVolume.open(self.config.data_root)
+            validate_capture_environment(self.config.recorder, data_volume.capture_directory(), self.config.sudo)
             import torch
             from gpu_iq_recognizer import SigRecGpuRecognizer
 
@@ -228,7 +230,7 @@ class FPGARecognitionWorker(QtCore.QObject):
             if self.cancelled.is_set():
                 return
             self.model_ready.emit(str(self.config.checkpoint), digest)
-            store = RecognitionStore()
+            store = RecognitionStore(data_volume=data_volume)
             model_settings = {}
             if getattr(recognizer, "preprocessing_id", None):
                 model_settings = dict(preprocessing_id=recognizer.preprocessing_id,
@@ -278,7 +280,7 @@ class FPGARecognitionWorker(QtCore.QObject):
                 phase = f"指定识别 · 第 {round_number} 轮" if fixed_plan else "频谱冻结"
                 if batches and capture is None:
                     self.status.emit(f"{phase} · 启动 XDMA 采集")
-                    capture = self._open_capture(resources)
+                    capture = self._open_capture(resources, data_volume)
                 for number, (payload, lanes) in enumerate(batches, 1):
                     self.status.emit(f"{phase} · 第 {number}/{len(batches)} 批 · 准备下发")
                     files, commit = self._collect_batch(payload, lanes, capture)
@@ -321,8 +323,9 @@ class FPGARecognitionWorker(QtCore.QObject):
                 finally:
                     self.stopped.emit(error)
 
-    def _open_capture(self, resources):
-        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="ku115-", dir=self.config.scratch))
+    def _open_capture(self, resources, data_volume):
+        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="ku115-", dir=data_volume.capture_directory()))
+        data_volume.require_path(directory, "XDMA 本轮采集目录")
         capture = XdmaCapture(self.config.recorder, directory, self.config.capture_mode,
                               self.config.sudo, self.cancelled)
         resources.callback(capture.close)

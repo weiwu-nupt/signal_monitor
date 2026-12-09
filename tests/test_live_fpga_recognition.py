@@ -17,6 +17,12 @@ from receiver.fpga_recognition import (
 from receiver.xdma_capture import XdmaCapture, read_captured_iq
 from receiver.kudp_protocol import NB
 from receiver.kudp_receiver import FineSpectrumConfirmation, KudpSpectrum
+from storage_layout import DataVolume
+
+
+def _test_volume(directory):
+    root = Path(directory).resolve()
+    return DataVolume(root, root.stat().st_dev)
 
 
 class LiveFPGARecognitionTests(unittest.TestCase):
@@ -261,7 +267,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
               patch("receiver.fpga_recognition.XdmaCapture") as factory):
             worker = FPGARecognitionWorker(
                 SimpleNamespace(send_target_result=lambda payload, *_a, **_kw: sequence.append(payload)),
-                SimpleNamespace(recorder="rec", capture_mode=1, sudo=False, scratch=scratch),
+                SimpleNamespace(recorder="rec", capture_mode=1, sudo=False, data_root=scratch),
             )
             capture = factory.return_value
             capture.start.side_effect = lambda: sequence.append("ready")
@@ -269,7 +275,9 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             capture.wait_for_frames.side_effect = TimeoutError("缺少 IQ")
             capture.close.side_effect = lambda: sequence.append("stop")
             with ExitStack() as stack:
-                self.assertIs(worker._open_capture(stack), capture)
+                volume = _test_volume(scratch)
+                self.assertIs(worker._open_capture(stack, volume), capture)
+                self.assertEqual(Path(factory.call_args.args[1]).parent, volume.root / "xdma")
                 with self.assertRaisesRegex(TimeoutError, "缺少 IQ"):
                     worker._collect_batch(b"batch", [(1, dict(frame_seconds=1, c2h_channel=8,
                                                               output_rate_hz=4_000_000))], capture)
@@ -286,7 +294,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             completed_rounds, processed_lanes = [], []
             worker = FPGARecognitionWorker(
                 SimpleNamespace(board=("board", 1234), send_target_result=lambda *_a, **_kw: 17),
-                SimpleNamespace(recorder="rec", scratch=directory, sudo=False,
+                SimpleNamespace(recorder="rec", data_root=directory, sudo=False,
                                 capture_mode=0, checkpoint="fake.pt"), spectrum_source="fpga_udp",
             )
             def collect(channels, timeout, *, after, skip_first, retired_channels):
@@ -328,6 +336,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                           Target("narrow", 0, 40_000_000, 5_000_001, 0),
                           Target("narrow", 0, 79_000_000, 100_000, 0)]
             with (
+                patch("receiver.fpga_recognition.DataVolume.open", return_value=_test_volume(directory)),
                 patch("receiver.fpga_recognition.validate_capture_environment"),
                 patch("receiver.fpga_recognition.EnergyDetector") as detector,
                 patch("receiver.fpga_recognition.RecognitionStore") as store,
@@ -384,7 +393,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             path.write_bytes(bytes(IQ_BYTES))
             worker = FPGARecognitionWorker(
                 SimpleNamespace(board=("board", 1234)),
-                SimpleNamespace(recorder="rec", scratch=directory, sudo=False,
+                SimpleNamespace(recorder="rec", data_root=directory, sudo=False,
                                 checkpoint="selected.pth", manual_rf_targets=((2_020_000_000, 5_000_000),)))
             events, errors, seen, rounds = [], [], [], []
             worker.model_ready.connect(lambda model, digest: events.append((model, digest)))
@@ -398,6 +407,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             # The saved target should run even though the automatic filter would exclude it.
             worker.submit(None, 2e9, 320e6, TargetFilter(10e6, 40e6))
             with (
+                patch("receiver.fpga_recognition.DataVolume.open", return_value=_test_volume(directory)),
                 patch("receiver.fpga_recognition.validate_capture_environment"),
                 patch("receiver.fpga_recognition.EnergyDetector") as detector,
                 patch("receiver.fpga_recognition.RecognitionStore") as store,

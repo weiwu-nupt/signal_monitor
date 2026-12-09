@@ -11,6 +11,8 @@ from urllib.parse import quote, unquote, urlparse
 
 import numpy as np
 
+from storage_layout import verify_postgres_disk
+
 POSTGRES_CONFIG = Path(__file__).resolve().parent / 'results' / 'postgresql.json'
 POSTGRES_DEFAULTS = dict(host='127.0.0.1', port=5432,
                          database='signal_monitor', user='postgres', password='')
@@ -200,7 +202,7 @@ class _SQLiteRecognitionStore:
 
 class _PostgreSQLRecognitionStore:
     """Network-safe record store.  IQ is retained in PostgreSQL BYTEA data."""
-    def __init__(self, dsn, *, read_only=False):
+    def __init__(self, dsn, *, read_only=False, data_volume=None):
         try:
             import psycopg2
             from psycopg2.extras import RealDictCursor
@@ -214,6 +216,11 @@ class _PostgreSQLRecognitionStore:
             if read_only:
                 self.connection.set_session(readonly=True, autocommit=True)
             else:
+                if data_volume is not None:
+                    try:
+                        verify_postgres_disk(self.connection, data_volume)
+                    except self._psycopg2.errors.InsufficientPrivilege as exc:
+                        raise RuntimeError("数据库账号无法读取 PostgreSQL 数据目录；请由管理员检查权限") from exc
                 self._create_schema()
         except BaseException:
             self.connection.close()
@@ -331,11 +338,14 @@ class _PostgreSQLRecognitionStore:
 
 class RecognitionStore:
     """Select PostgreSQL for normal operation; paths retain SQLite test support."""
-    def __init__(self, database=None, *, read_only=False):
+    def __init__(self, database=None, *, read_only=False, data_volume=None):
         self.database = database_url() if database is None else database
-        self._impl = (_PostgreSQLRecognitionStore(self.database, read_only=read_only)
-                      if isinstance(self.database, str) and self.database.startswith(('postgres://', 'postgresql://'))
-                      else _SQLiteRecognitionStore(self.database, read_only=read_only))
+        if isinstance(self.database, str) and self.database.startswith(('postgres://', 'postgresql://')):
+            self._impl = _PostgreSQLRecognitionStore(self.database, read_only=read_only, data_volume=data_volume)
+        elif data_volume is not None and not read_only:
+            raise ValueError("实时识别需要数据盘上的本机 PostgreSQL，不能回退到 SQLite")
+        else:
+            self._impl = _SQLiteRecognitionStore(self.database, read_only=read_only)
 
     @property
     def connection(self):
