@@ -19,6 +19,12 @@ from PyQt6 import QtCore
 from . import scpi
 
 
+def send_control_commands(endpoint, commands, *, timeout=2.0) -> None:
+    """Send a short SCPI transaction without opening a receiver data stream."""
+    with socket.create_connection(endpoint, timeout=timeout) as sock:
+        sock.sendall(b''.join(scpi.term(command) for command in commands))
+
+
 class TcpControl(QtCore.QObject):
     connected = QtCore.pyqtSignal()
     disconnected = QtCore.pyqtSignal()

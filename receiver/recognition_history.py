@@ -10,7 +10,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
-from iq_file_source import spectrum_power
+from iq_file_source import power_to_dbfs, replay_peak_spectrum, spectrum_power
 from recognition_store import RecognitionStore
 from .ffm_spectrum import FFMSpectrumPlot, level_range_text, reference_level_for_frame
 from .inputs import NumberInput
@@ -132,6 +132,7 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.sample_rate = 0
         self.frame_samples = 0
         self.frame_count = 0
+        self.peak_power = None
         self.setWindowTitle('记录频谱回放')
         self.resize(1200, 620)
         layout = QtWidgets.QVBoxLayout(self)
@@ -139,6 +140,10 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.status = QtWidgets.QLabel("选中历史记录后读取 IQ 频谱")
         self.status.setWordWrap(True)
         header.addWidget(self.status, 1)
+        self.peak_button = QtWidgets.QPushButton("整段峰值")
+        self.peak_button.setToolTip("显示整条 IQ 记录在每个频点达到的最高值；播放或拖动进度条可回到逐帧")
+        self.peak_button.clicked.connect(lambda: self._show_peak())
+        header.addWidget(self.peak_button)
         self.auto_adjust_button = QtWidgets.QPushButton("自动调整")
         self.auto_adjust_button.setToolTip("按当前帧调整参考电平；保持横向缩放、标称间隔和间隔数量")
         self.auto_adjust_button.clicked.connect(self.auto_adjust)
@@ -221,13 +226,14 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         self.record = None
         self.raw_iq = None
         self.frame_count = 0
+        self.peak_power = None
         self.plot.clear_trace()
         self.plot.set_frequency_range(0.0, 1.0)
         self.band.hide()
         self.frame_label.setText("未加载")
         self.status.setText("选中历史记录后读取 IQ 频谱")
         for control in (self.previous_button, self.next_button, self.play_button,
-                        self.frame_slider, self.auto_adjust_button):
+                        self.frame_slider, self.auto_adjust_button, self.peak_button):
             control.setEnabled(False)
 
     def replay_record(self, record, store):
@@ -245,13 +251,14 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
             self.record = record
             self.status.setText(f'无法回放该记录的频谱：{exc}')
 
-    def show_iq(self, record, iq, rate):
+    def show_iq(self, record, iq, rate, peak_power=None):
         if rate <= 0 or iq.ndim != 2 or iq.shape[1] != 2 or not len(iq):
             raise ValueError("该记录没有有效 IQ")
         self.clear_record()
         self.record, self.raw_iq, self.sample_rate = record, iq, rate
         self.frame_samples = max(1, round(rate*.01))
         self.frame_count = (len(iq)+self.frame_samples-1)//self.frame_samples
+        self.peak_power = replay_peak_spectrum(iq, self.frame_samples) if peak_power is None else peak_power
         self.frame_slider.blockSignals(True)
         self.frame_slider.setRange(0, self.frame_count-1)
         self.frame_slider.setValue(0)
@@ -259,33 +266,44 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
         half = record['bandwidth_hz']/2
         self.band.setRegion((record['center_hz']-half, record['center_hz']+half))
         self.band.show()
-        self._show_frame(0, reset_range=True)
+        self._show_peak(reset_range=True)
         for control in (self.previous_button, self.next_button, self.play_button,
-                        self.frame_slider, self.auto_adjust_button):
+                        self.frame_slider, self.auto_adjust_button, self.peak_button):
             control.setEnabled(True)
 
-    def _show_frame(self, index, reset_range=False):
+    def _show_peak(self, reset_range=False):
+        if self.peak_power is None:
+            return
+        self.play_button.setChecked(False)
+        self._paint_power(self.peak_power, reset_range)
+        self.frame_label.setText(f'整段峰值 · {self.frame_count} 帧')
+        self.status.setText(
+            f'记录 #{self.record["id"]} · 整段峰值（{len(self.raw_iq)/self.sample_rate*1000:.3f} ms） | '
+            f'{self.sample_rate/1e6:.6f} MSps。播放或拖动进度条查看逐帧。蓝色区域为检测带宽。')
+        self.auto_adjust()
+
+    def _show_frame(self, index):
         if self.raw_iq is None or not self.frame_count:
             return
         index = max(0, min(int(index), self.frame_count-1))
         start = index*self.frame_samples
         raw = self.raw_iq[start:start+self.frame_samples]
         power = spectrum_power(raw)
-        axis = self.record['center_hz'] + np.fft.fftshift(
-            np.fft.fftfreq(len(power), 1/self.sample_rate))
-        self.plot.update_spectrum(axis, 10*np.log10(np.maximum(power, 1e-20)))
+        self._paint_power(power)
         end = min(start+len(raw), len(self.raw_iq))
         self.frame_label.setText(f'第 {index+1}/{self.frame_count} 帧')
         self.status.setText(
-            f'连续重采样 IQ 回放：{start/self.sample_rate*1000:.3f}–'
+            f'记录 #{self.record["id"]} · 连续重采样 IQ 回放：{start/self.sample_rate*1000:.3f}–'
             f'{end/self.sample_rate*1000:.3f} ms / 共 {len(self.raw_iq)/self.sample_rate*1000:.3f} ms | '
             f'{self.sample_rate/1e6:.6f} MSps。蓝色区域为检测带宽。')
+    def _paint_power(self, power, reset_range=False):
+        center = self.record['center_hz']
+        axis = center + np.fft.fftshift(np.fft.fftfreq(len(power), 1/self.sample_rate))
+        self.plot.update_spectrum(axis, power_to_dbfs(power))
         if reset_range:
-            center = self.record['center_hz']
             half = self.sample_rate / 2
             self.plot.set_frequency_range(center - half, center + half,
                                           resolution_hz=self.sample_rate / len(power))
-            self.auto_adjust()
 
     def _display_scale(self):
         return self.reference_level.value(), self.level_interval.value(), self.interval_count.value()
@@ -321,7 +339,11 @@ class RecordedSpectrumDialog(QtWidgets.QDialog):
 
     def _set_playing(self, playing):
         self.play_button.setText('暂停' if playing else '播放')
-        self.timer.start() if playing and self.frame_count else self.timer.stop()
+        if playing and self.frame_count:
+            self._show_frame(self.frame_slider.value())
+            self.timer.start()
+        else:
+            self.timer.stop()
 
     def closeEvent(self, event):
         self.timer.stop()
@@ -580,8 +602,8 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
             elif operation == "query":
                 self._show_page(*result)
             elif operation == "replay":
-                record, iq, rate = result
-                self.replay.show_iq(record, iq, rate)
+                record, iq, rate, peak = result
+                self.replay.show_iq(record, iq, rate, peak)
                 self.status.setText(f"已读取记录 {record['id']} · {len(iq):,} 个复数 IQ 点")
             else:
                 destination, count = result
@@ -645,7 +667,7 @@ class RecognitionHistoryPage(QtWidgets.QWidget):
 
         def read_iq():
             iq, rate = _history_read(path, RecognitionStore.load_iq, record["id"])
-            return record, iq, rate
+            return record, iq, rate, replay_peak_spectrum(iq, max(1, round(rate*.01)))
 
         self._start_job("replay", f"正在读取记录 {record['id']} 的 IQ…", read_iq)
 

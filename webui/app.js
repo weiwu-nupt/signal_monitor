@@ -83,7 +83,7 @@ class Spectrum {
     this.el.addEventListener("pointermove", e => {
       if (!this.trace.length) return;
       const f = this.frequency(e.offsetX);
-      this.cursor.textContent = mhz(f) + " MHz";
+      this.cursor.textContent = (this.basebandOnly ? "频偏 " : "") + mhz(f) + " MHz";
       if (this.drag && Math.abs(e.offsetX - this.drag.x) > 3) {
         this.drag.moved = true;
         const shift = (this.drag.x - e.offsetX) * (this.drag.b - this.drag.a) / this.plotWidth();
@@ -126,6 +126,7 @@ class Spectrum {
       this.high = this.b = value.high;
     }
     this.unit = value.unit;
+    this.basebandOnly = value.basebandOnly;
     this.trace = value.trace;
     this.step = value.binHz ? 8 * value.binHz : undefined;
     this.empty.hidden = !!this.trace.length;
@@ -166,7 +167,7 @@ class Spectrum {
         ctx.strokeStyle = i === 0 || i === n ? "#334b63" : "#1d2d40";
         ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + ph); ctx.stroke();
       }
-      this.range.textContent = this.trace.length ? mhz(this.a) + " – " + mhz(this.b) + " MHz" : "—";
+      this.range.textContent = this.trace.length ? (this.basebandOnly ? "频偏 " : "") + mhz(this.a) + " – " + mhz(this.b) + " MHz" : "—";
     }
     if (!this.trace.length || !(range > 0)) return;
     ctx.save();
@@ -254,7 +255,7 @@ function renderLive(value) {
   $("monitorStatus").textContent = value.status;
   $("recognitionStatus").textContent = value.recognition;
   $("pause").textContent = value.paused ? "恢复画面" : "暂停画面";
-  $("recognize").disabled = !value.running || value.recognizing || !value.models.length || commanding;
+  $("recognize").disabled = !value.running || value.basebandOnly || value.recognizing || !value.models.length || commanding;
   $("stopRecognition").disabled = !value.recognizing || commanding;
   $("connect").disabled = value.recognizing || commanding;
   $("disconnect").disabled = !value.connected || commanding;
@@ -330,7 +331,7 @@ async function command(action, data = {}) {
   if (state) renderLive({...state, trace: undefined});
   try {
     await api("/api/command", {action, data});
-    if (action === "apply-filters") notice("已应用筛选，下一个识别帧生效");
+    if (action === "apply-filters") notice("已应用筛选：范围外不显示，下轮按新条件下发");
   } catch (error) { notice(error.message, true); }
   finally {
     commanding = false;
@@ -482,29 +483,32 @@ function haltPlayback() {
 function openRecord(row, element) {
   haltPlayback();
   record = row; frame = count = 0;
-  $("play").disabled = $("rewind").disabled = $("timeline").disabled = true;
+  $("play").disabled = $("rewind").disabled = $("timeline").disabled = $("replayPeak").disabled = true;
   $("timeline").value = 0;
   $("download").disabled = false;
   for (const item of $("historyRows").children) item.classList.toggle("selected", item === element);
   replayPlot.data({trace: [], low: 0, high: 1, unit: "dBFS/bin"});
   $("replayEmpty").textContent = "正在读取 IQ…";
   $("playStatus").textContent = "正在读取记录 #" + row.id + "…";
-  loadFrame(0);
+  loadFrame(0, true);
 }
 
-async function loadFrame(index) {
+async function loadFrame(index, peakView = false) {
   if (!record) return;
   const recordId = record.id, version = ++replayVersion;
   const start = performance.now();
   try {
-    const data = await api("/api/history/" + recordId + "/spectrum?frame=" + index);
+    const data = await api("/api/history/" + recordId + "/spectrum?frame=" + index + (peakView ? "&view=peak" : ""));
     if (version !== replayVersion) return;
     frame = data.frame; count = data.count;
     replayPlot.data(data);
+    if (data.peakView) replayPlot.fit();
     $("timeline").max = Math.max(0, count - 1);
     $("timeline").value = frame;
     $("play").disabled = $("rewind").disabled = $("timeline").disabled = count <= 1;
-    $("playStatus").textContent = "#" + recordId + " · " + (frame + 1) + "/" + count + " 帧 · " + (data.sampleRate / 1000).toLocaleString() + " kS/s";
+    $("replayPeak").disabled = false;
+    const time = data.peakView ? "整段峰值 · " + data.durationMs.toFixed(3) + " ms" : (frame + 1) + "/" + count + " 帧";
+    $("playStatus").textContent = "#" + recordId + " · " + time + " · " + (data.sampleRate / 1000).toLocaleString() + " kS/s";
     if (playing) {
       if (frame >= count - 1) haltPlayback();
       else {
@@ -529,6 +533,7 @@ $("play").onclick = () => {
 };
 $("rewind").onclick = () => { haltPlayback(); loadFrame(0); };
 $("timeline").oninput = () => { haltPlayback(); loadFrame(+$("timeline").value); };
+$("replayPeak").onclick = () => { haltPlayback(); loadFrame(frame, true); };
 $("download").onclick = async () => {
   if (!record) return;
   const id = record.id;

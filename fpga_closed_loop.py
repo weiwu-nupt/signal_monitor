@@ -93,9 +93,12 @@ class TargetFilter:
             raise ValueError('最小识别带宽不能大于最大识别带宽')
 
     def allows(self, target: Target) -> bool:
+        return self.allows_bandwidth(target.bandwidth_hz)
+
+    def allows_bandwidth(self, bandwidth_hz: float) -> bool:
         return (
-            (self.bandwidth_min_hz is None or target.bandwidth_hz >= self.bandwidth_min_hz)
-            and (self.bandwidth_max_hz is None or target.bandwidth_hz <= self.bandwidth_max_hz)
+            (self.bandwidth_min_hz is None or bandwidth_hz >= self.bandwidth_min_hz)
+            and (self.bandwidth_max_hz is None or bandwidth_hz <= self.bandwidth_max_hz)
         )
 
 

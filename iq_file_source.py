@@ -98,20 +98,43 @@ class IQReplayReader:
 
 def spectrum_power(raw, nfft=32768):
     """Average Hann periodograms in linear power; units are dBFS per FFT bin."""
+    if not len(raw) or nfft < 1:
+        raise ValueError('频谱计算需要有效的 IQ 数据和 FFT 点数')
     iq = (raw[:, 0].astype(np.float32) + 1j * raw[:, 1].astype(np.float32)) / 32768
-    if len(iq) < nfft:
-        iq = np.pad(iq, (0, nfft - len(iq)))
-    # Include the last partial block without allowing a large temporary FFT array.
-    window = np.hanning(nfft)
+    window = None
     total = np.zeros(nfft)
-    blocks = 0
     for start in range(0, len(iq), nfft):
         part = iq[start:start+nfft]
-        if len(part) < nfft:
-            part = np.pad(part, (0, nfft-len(part)))
-        total += np.abs(np.fft.fft(part * window)) ** 2
-        blocks += 1
-    return np.fft.fftshift(total / (blocks * window.sum() ** 2))
+        count = len(part)
+        if window is None or len(window) != count:
+            window = np.hanning(count) if count >= 3 else np.ones(count)
+            gain = window.sum()
+        # Window the measured samples before zero-padding, including the final partial frame.
+        total += count * np.abs(np.fft.fft(part * window, n=nfft) / gain) ** 2
+    return np.fft.fftshift(total / len(iq))
+
+
+def power_to_dbfs(power):
+    """Convert linear FFT power; use a finite display value only for exact zeros."""
+    db = np.full_like(power, -30.0, dtype=np.float64)
+    np.log10(power, out=db, where=power > 0)
+    return 10 * db
+
+
+def replay_peak_spectrum(raw, frame_samples):
+    """Max hold over the saved IQ, with overlap so frame edges don't hide bursts."""
+    size = min(len(raw), frame_samples)
+    if size < 1:
+        raise ValueError('回放记录没有有效 IQ')
+    # A dense zero-padded grid adds little to the whole-record overview. Use
+    # enough FFT bins for the actual window and keep each transform bounded.
+    nfft = min(32768, 1 << (size - 1).bit_length())
+    last = len(raw) - size
+    peak = np.zeros(nfft)
+    for start in range(0, last, max(1, size // 2)):
+        np.maximum(peak, spectrum_power(raw[start:start+size], nfft), out=peak)
+    # End-align a full window rather than letting a tiny tail light up every bin.
+    return np.maximum(peak, spectrum_power(raw[last:], nfft), out=peak)
 
 
 def extract_channel(raw, sample_rate, center_hz, bandwidth_hz, fft=None,

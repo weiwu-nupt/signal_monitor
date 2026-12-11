@@ -24,6 +24,7 @@ from .xdma_capture import (
 
 DEFAULT_NARROW_PEAK_DB = 10.0
 IQ_CAPTURE_TIMEOUT_S = 1200.0
+AUTO_FIXED_WIDE_THRESHOLD_HZ = 6_250_000
 # A reused lane can need two blocks before one is accepted. Bound the
 # estimated extra traffic caused by speed differences over that interval.
 MAX_BATCH_EXTRA_IQ_BYTES = 512 * 1024 * 1024
@@ -141,17 +142,20 @@ class _PendingLiveBatch:
         return hardware.build_batch(self.records), tuple(zip(self.ids, self.accepted))
 
 
-def plan_live_batches(targets, bandwidth_filter):
-    """Fill existing batches first, subject to board and estimated write limits."""
+def plan_live_batches(targets, bandwidth_filter, *, automatic=False):
+    """Filter and publish measured bands; plan DDC using the requested capture widths."""
     rows = []
     candidates = []
     seen = set()
-    for identifier, target in enumerate(targets, 1):
+    for identifier, target in enumerate(filter(bandwidth_filter.allows, targets), 1):
         state = "待下发"
-        key = (target.target_type, target.center_hz, target.bandwidth_hz)
-        if not bandwidth_filter.allows(target):
-            state = "超出识别范围"
-        elif target.target_type == "narrow" and target.bandwidth_hz < hardware.NB_MIN_BW_HZ:
+        bandwidth = target.bandwidth_hz
+        if automatic and target.target_type == "wide" and bandwidth > AUTO_FIXED_WIDE_THRESHOLD_HZ:
+            bandwidth = hardware.WB_MAX_BW_HZ
+        key = (target.target_type, target.center_hz, bandwidth)
+        if target.target_type == "wide" and bandwidth > hardware.WB_MAX_BW_HZ:
+            state = f"超出硬件采集上限 {hardware.WB_MAX_BW_HZ/1e6:g} MHz，不下发"
+        elif target.target_type == "narrow" and bandwidth < hardware.NB_MIN_BW_HZ:
             state = f"硬件不支持：低于最小采集带宽 {hardware.NB_MIN_BW_HZ/1000:g} kHz，不下发"
         elif key in seen:
             state = "重复检测"
@@ -160,16 +164,18 @@ def plan_live_batches(targets, bandwidth_filter):
             try:
                 # Required wire field: for narrow targets request BW, so the
                 # actual output is 4 * BW. Wide targets use board decimation.
-                requested = (target.bandwidth_hz if target.target_type == "narrow"
-                             else hardware.calc_wb_output_rate_hz(target.bandwidth_hz))
-                record = hardware.make_target(target.target_type, 0, target.center_hz,
-                                              target.bandwidth_hz, requested)
+                requested = bandwidth if target.target_type == "narrow" else hardware.calc_wb_output_rate_hz(bandwidth)
+                record = hardware.make_target(target.target_type, 0, target.center_hz, bandwidth, requested)
                 entry, = hardware.predict_ddc_batch_plan([record])["entries"]
                 if not entry["accepted"]:
                     raise ValueError(entry["reject_reason"])
             except ValueError as error:
                 state = f"硬件不支持：{error}"
             else:
+                if bandwidth != target.bandwidth_hz:
+                    state = f"待下发 · 采集 {bandwidth/1e6:g} MHz"
+                    if bandwidth < target.bandwidth_hz:
+                        state += "（未覆盖全带宽）"
                 candidates.append((entry["output_rate_hz"], identifier, record))
         rows.append((identifier, target, state))
 
@@ -270,10 +276,9 @@ class FPGARecognitionWorker(QtCore.QObject):
                         fixed_plan = (center, batches)
                     else:
                         targets = classify_live_targets(detect_receiver_spectrum(detector, frame, center), span)
-                        if fpga_udp:
-                            targets = [target for target in targets if target.bandwidth_hz <= hardware.WB_MAX_BW_HZ]
-                        rows, batches = plan_live_batches(targets, selected_filter)
+                        rows, batches = plan_live_batches(targets, selected_filter, automatic=True)
                         self.targets.emit(rows)
+                    measured_bandwidths = {identifier: target.bandwidth_hz for identifier, target, _ in rows}
                 else:
                     center, batches = fixed_plan
                 round_number += 1
@@ -300,7 +305,8 @@ class FPGARecognitionWorker(QtCore.QObject):
                                  narrow_peak_threshold_db=frame.narrow_peak_db if frame else None,
                                  channel_type=entry["target_type"], channel_slot=entry["c2h_channel"],
                                  center_hz=center + entry["center_hz"], rf_center_hz=center,
-                                 baseband_center_hz=entry["center_hz"], bandwidth_hz=entry["bandwidth_hz"]),
+                                 baseband_center_hz=entry["center_hz"], bandwidth_hz=measured_bandwidths[identifier],
+                                 capture_bandwidth_hz=entry["bandwidth_hz"]),
                             cancelled=self.cancelled.is_set,
                         )
                         self.row_changed.emit(identifier, f"{result.class_name} {result.confidence:.1%} · 记录 {packet_id}")

@@ -118,13 +118,16 @@ class ReceiverPagesManager(QtCore.QObject):
             self.controller.connect_receiver(rx, local, port)
 
     def _open_fpga_udp(self):
-        dialog = FpgaUdpDialog(self.win)
+        endpoint = (self.cfg.receiver_ip, self.cfg.tcp_port)
+        dialog = FpgaUdpDialog(self.win, receiver_endpoint=endpoint)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
         board, listen, mask, tx_port = dialog.values()
-        if self.controller.connect_fpga_udp(board, listen, mask=mask, board_tx_port=tx_port):
+        if self.controller.connect_fpga_udp(board, listen, receiver_endpoint=endpoint,
+                                            mask=mask, board_tx_port=tx_port):
             self.lbl_target.setText(f"UDP {board[0]}:{board[1]} → 本机:{listen[1]}")
             self._show_receiver()
+            self.pages[RxMode.FFM]._on_apply()
 
     # -------- 状态回调 --------
 

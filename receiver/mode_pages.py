@@ -265,7 +265,7 @@ class FFMPage(_BasePage):
         mode_row.addRow("识别方式", self.task_mode)
         layout.addLayout(mode_row)
         self.recognition_bandwidth = RecognitionBandwidth(hardware=True)
-        self.recognition_bandwidth.changed.connect(self.controller.set_recognition_filter)
+        self.recognition_bandwidth.changed.connect(self._apply_live_bandwidth_filter)
         layout.addWidget(self.recognition_bandwidth)
         self.manual_targets = ManualTargetsEditor()
         self.manual_targets.hide()
@@ -347,6 +347,7 @@ class FFMPage(_BasePage):
         self._manual_run = False
         self._receiver_snapshot_id = 0
         self._fpga_regions = []
+        self._fpga_rows = []
         self.show_recognition.toggled.connect(self._show_recognition_regions)
         self.spectrum.scene().sigMouseClicked.connect(self._spectrum_clicked)
         self._refresh_ms = 100
@@ -370,6 +371,7 @@ class FFMPage(_BasePage):
 
     def _fpga_stream_changed(self, enabled):
         self.spectrum.set_fpga_units(enabled)
+        self.spectrum.setLabel("bottom", "频率", units="Hz")
         self.spectrum.set_pixel_peak_trace(False)
         self.spectrum.clear_trace()
         self.panel.set_fpga_units(enabled)
@@ -378,7 +380,7 @@ class FFMPage(_BasePage):
         self._last_ffm_update_ms = 0
         self.fpga_dc_filter.setVisible(enabled)
         self.fpga_stream_info.setVisible(enabled)
-        self.fpga_stream_info.setText("频谱来源：FPGA UDP" if enabled else "")
+        self.fpga_stream_info.setText("FPGA UDP · 等待接收机调谐" if enabled else "")
         self._clear_fpga_candidates()
         self.fpga_table.setVisible(False)
         if enabled:
@@ -512,7 +514,18 @@ class FFMPage(_BasePage):
         for region in self._fpga_regions:
             self.spectrum.removeItem(region)
         self._fpga_regions.clear()
+        self._fpga_rows.clear()
         self.fpga_table.setRowCount(0)
+
+    @QtCore.pyqtSlot(object)
+    def _apply_live_bandwidth_filter(self, selected_filter):
+        self.controller.set_recognition_filter(selected_filter)
+        if self._manual_run:
+            return
+        visible = [row for row in self._fpga_rows if selected_filter.allows(row[1])]
+        if len(visible) != len(self._fpga_rows):
+            self._on_fpga_targets(visible)
+        self.controller.statusMessage.emit("识别筛选已应用 · 范围外不显示，下轮按新条件下发")
 
     @QtCore.pyqtSlot(bool)
     def _show_recognition_regions(self, visible):
@@ -556,7 +569,9 @@ class FFMPage(_BasePage):
 
     @QtCore.pyqtSlot(object)
     def _on_fpga_targets(self, rows):
+        rows = [row for row in rows if self._manual_run or self.controller.recognition_filter.allows(row[1])]
         self._clear_fpga_candidates()
+        self._fpga_rows = rows
         self.fpga_table.setRowCount(len(rows))
         rf_center, _ = self._configured_band
         for index, (identifier, target, state) in enumerate(rows):
@@ -580,9 +595,11 @@ class FFMPage(_BasePage):
 
     @QtCore.pyqtSlot(int, str)
     def _on_fpga_row_changed(self, identifier, state):
-        item = self.fpga_table.item(identifier - 1, 4)
-        if item is not None:
-            item.setText(state)
+        for index, (number, target, _) in enumerate(self._fpga_rows):
+            if number == identifier:
+                self._fpga_rows[index] = (number, target, state)
+                self.fpga_table.item(index, 4).setText(state)
+                break
 
     @QtCore.pyqtSlot(object)
     def _on_fpga_spectrum(self, frame):
@@ -591,6 +608,9 @@ class FFMPage(_BasePage):
         if frame.kind == NB and frame.narrow_dc_filter != self.fpga_dc_filter.isChecked():
             return  # Discard frames decoded before the checkbox changed.
         rf_center_hz, span = self._configured_band
+        baseband_only = self.controller.fpga_baseband_only
+        if baseband_only:
+            rf_center_hz = 0
         left, right = frame.frequencies_hz.searchsorted([-span / 2, span / 2])
         if right - left < 2:
             return
@@ -640,7 +660,8 @@ class FFMPage(_BasePage):
         self.fpga_stream_info.setText(
             f'FPGA UDP {kind} #{frame.message_id}\n'
             f'{len(frame.frequencies_hz):,} 点 · {spacing:g} Hz/点{dc_status}{confirmation_status}' +
-            (f'\n预览检测 {len(targets)} 路 · 符合带宽 {selected} 路' if self._live_worker is None else ""))
+            ('\n仅显示频偏 · 接收机调谐未成功' if baseband_only else
+             f'\n预览检测 {len(targets)} 路 · 符合带宽 {selected} 路' if self._live_worker is None else ""))
         if start_round:
             detection_levels = confirmed if confirmed is not None else levels
             detection_axis = rf_center_hz + frame.frequencies_hz if confirmed is not None else rf_axis_hz
@@ -698,17 +719,20 @@ class FFMPage(_BasePage):
         self.panel.ref.setValue(min(upper, max(lower, reference)))
         return self._update_level_scale()
 
-    def _apply_display_axes(self, config):
-        center = config.center_mhz * 1e6
-        span = config.span_khz * 1e3
+    def _set_frequency_axes(self, center, span, resolution, *, baseband=False):
         # 零跨距仍按 0 下发；坐标保留 1 Hz 的最小显示范围，避免除零。
         display_span = max(1.0, span)
         start, stop = center - display_span / 2, center + display_span / 2
         self.waterfall.set_freq_range(start, stop)
-        resolution = config.step_khz * 1e3
         constrain_frequency_view(self.waterfall, start, stop, resolution)
         self.spectrum.set_frequency_range(start, stop, resolution_hz=resolution)
+        self.spectrum.setLabel("bottom", "频偏" if baseband else "频率", units="Hz")
         self._update_level_scale()
+
+    def _apply_display_axes(self, config):
+        center = config.center_mhz * 1e6
+        span = config.span_khz * 1e3
+        self._set_frequency_axes(center, span, config.step_khz * 1e3)
         self._configured_band = (center, span)
         self._spectrum_stitcher.configure(center, span)
 
@@ -720,14 +744,26 @@ class FFMPage(_BasePage):
         except ValueError as error:
             QtWidgets.QMessageBox.warning(self, "参数无效", str(error))
             return False
-        self._apply_display_axes(config)
         self.spectrum.clear_trace()
         self.waterfall.clear_history()
         self._clear_fpga_candidates()
+        fpga = self.controller.fpga_udp_active
+        if fpga:
+            if not self.controller.apply_mode(self.mode, config):
+                if self.controller.fpga_baseband_only:
+                    self._set_frequency_axes(0, self._configured_band[1], config.step_khz * 1e3, baseband=True)
+                    self._last_ffm_update_ms = 0
+                    self.fpga_stream_info.setText("调谐下发失败 · 等待 FPGA 频偏谱 · 暂不可识别")
+                    self.fpga_recognition_button.setEnabled(False)
+                return False
+            self.fpga_recognition_button.setEnabled(True)
+            self.fpga_stream_info.setText("FPGA UDP · 已下发接收机调谐，等待新频谱")
+        self._apply_display_axes(config)
         self._spectrum_stitcher.configure(*self._configured_band)
         self._last_ffm_update_ms = 0
         self._refresh_ms = config.dpx_refresh_ms
-        self.controller.apply_mode(self.mode, config)
+        if not fpga:
+            self.controller.apply_mode(self.mode, config)
         return True
 
     @QtCore.pyqtSlot(object)

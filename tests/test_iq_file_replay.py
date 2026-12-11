@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from PyQt6 import QtWidgets
 
-from iq_file_source import (inspect_iq_file, IQReplayReader, spectrum_power,
+from iq_file_source import (inspect_iq_file, IQReplayReader, spectrum_power, power_to_dbfs, replay_peak_spectrum,
                             extract_channel, detect_signals)
 from fpga_closed_loop import EnergyDetector
 from receiver.file_replay import FileReplayPage, smooth_spectrum
@@ -60,6 +60,36 @@ class FileTests(unittest.TestCase):
         self.assertAlmostEqual(float(channel[:, 0].mean()), 10000, delta=2)
         self.assertLess(np.abs(channel[:, 1]).max(), 2)
 
+    def test_short_frames_are_windowed_and_normalized_before_zero_padding(self):
+        nfft = 32768
+        # 500 samples at 50 kSps is a 10 ms history frame, as in the report.
+        # An exact fs/4 tone avoids quantization error and lands on one FFT bin.
+        cycle = [[16384, 0], [0, 16384], [-16384, 0], [0, -16384]]
+        raw = np.tile(np.array(cycle, dtype=np.int16), ((nfft+500+3)//4, 1))[:nfft+500]
+        for samples in (1, 2, 500, nfft, nfft+500):
+            with self.subTest(samples=samples):
+                power = spectrum_power(raw[:samples], nfft)
+                self.assertEqual(len(power), nfft)
+                self.assertAlmostEqual(power[nfft*3//4], .25)
+                if samples >= 500:
+                    self.assertEqual(np.argmax(power), nfft*3//4)
+
+    def test_nonzero_power_below_minus_200_dbfs_is_not_clipped(self):
+        np.testing.assert_allclose(power_to_dbfs(np.array([1e-19, 1e-21, 1e-24, 0.])),
+                                   [-190, -210, -240, -300])
+
+    def test_replay_overview_finds_a_burst_between_quiet_frames(self):
+        rate, size = 246876, 2469
+        iq = np.random.default_rng(41).integers(-3, 4, (size*4+1, 2), dtype=np.int16)
+        tone = 128*np.exp(2j*np.pi*np.arange(512)/16)
+        # The burst straddles a 10 ms frame boundary; the first and last frames have no burst.
+        iq[2*size-256:2*size+256] += np.rint(np.column_stack((tone.real, tone.imag))).astype(np.int16)
+        self.assertLess(max(power_to_dbfs(spectrum_power(iq[:size]))), -100)
+        peak = replay_peak_spectrum(iq, size)
+        f = np.fft.fftshift(np.fft.fftfreq(len(peak), 1/rate))
+        self.assertEqual(f[np.argmax(peak)], rate/16)
+        self.assertGreater(max(power_to_dbfs(peak)), -65)
+
     def test_detector_frequency_is_invariant_to_power_scale(self):
         power = np.full(8192, 1e-10)
         power[5000:5040] = 1e-7
@@ -92,13 +122,17 @@ class FileTests(unittest.TestCase):
             try:
                 frequency, values = dialog.curve.getData()
                 self.assertEqual(len(frequency), len(values))
-                self.assertEqual(len(frequency), 32768)
+                self.assertEqual(len(frequency), 4096)
+                self.assertAlmostEqual(np.max(values), 20*np.log10(1000/32768), places=4)
                 self.assertAlmostEqual(sum(dialog.band.getRegion()) / 2, 700100000.0)
                 self.assertEqual(dialog.frame_count, 2)
+                self.assertIn('记录 #1', dialog.status.text())
+                self.assertIn('整段峰值', dialog.status.text())
                 before = dialog.plot.getViewBox().viewRange()
                 dialog.next_button.click()
                 self.assertEqual(dialog.frame_slider.value(), 1)
                 self.assertIn('第 2/2 帧', dialog.frame_label.text())
+                self.assertEqual(len(dialog.curve.getData()[0]), 32768)
                 self.assertEqual(dialog.plot.getViewBox().viewRange(), before)
                 lo, hi = 700100000 - 160000, 700100000 + 160000
                 plot = dialog.plot
@@ -114,12 +148,12 @@ class FileTests(unittest.TestCase):
                 zoomed = view.viewRange()[0]
                 dialog.level_interval.setValue(8)
                 dialog.interval_count.setValue(6)
-                dialog.reference_level.setValue(-10)
+                dialog.reference_level.setValue(20)
                 dialog._apply_level_scale()
                 dialog.auto_adjust_button.click()
                 np.testing.assert_allclose(view.viewRange()[0], zoomed, rtol=0, atol=.01)
                 self.assertEqual(np.ptp(view.viewRange()[1]), 48)
-                self.assertNotEqual(dialog.reference_level.value(), -10)
+                self.assertEqual(dialog.reference_level.value(), -10)
                 self.assertIn("共 6 个标称间隔", dialog.level_range_hint.text())
                 plot.reset_view()
                 np.testing.assert_allclose(view.viewRange()[0], [lo, hi], rtol=0, atol=.01)

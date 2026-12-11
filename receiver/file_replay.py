@@ -8,7 +8,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from iq_file_source import (inspect_iq_file, IQReplayReader, spectrum_power,
+from iq_file_source import (inspect_iq_file, IQReplayReader, spectrum_power, power_to_dbfs,
                             detect_signals, collect_channel_batch)
 from fpga_closed_loop import EnergyDetector
 from recognition_schedule import target_batches, classify_target
@@ -398,7 +398,7 @@ class ReplayWorker:
                 state = dict(frame=frame, axis=axis, center=self.center, nn_state=nn_state,
                              model_error=model_error,
                              source_start_sample=start,
-                             db=10*np.log10(np.maximum(power, 1e-20)),
+                             db=power_to_dbfs(power),
                              # Mark every detected occupied interval in the
                              # spectrum, including one that cannot yet be
                              # sampled at 3x its width.  Scheduling remains

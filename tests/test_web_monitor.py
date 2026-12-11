@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import json
@@ -16,6 +16,7 @@ import wave
 import numpy as np
 from PyQt6 import QtWidgets
 
+from fpga_closed_loop import Target
 from receiver.kudp_protocol import NB
 from receiver.rx_config import RxConfig
 from recognition_results import WindowPrediction, majority_result
@@ -92,6 +93,52 @@ class WebMonitorTests(TestCase):
         y[53] = 90
         self.assertIn([53, 90], trace_points(x, y, 25, 75, maximum=8))
 
+    def test_web_bandwidth_filter_prunes_visible_rows_and_keeps_worker_ids(self):
+        monitor = WebMonitor('.', RxConfig(), ('127.0.0.1', 1234), ('127.0.0.1', 8080))
+        rows = [(1, Target('narrow', 0, -40_000_000, 20_312, 0), '待下发'),
+                (2, Target('wide', 0, 0, 36_958_594, 0), '待下发'),
+                (3, Target('narrow', 0, 96_000_000, 8_594, 0), '待下发')]
+        monitor._targets(rows)
+        self.assertEqual(len(monitor.state()['targets']), 3)
+        monitor.command('apply-filters', {'minimum': '1', 'peak': '10'})
+        self.assertEqual([row['id'] for row in monitor.state()['targets']], [2])
+        monitor._targets(rows)
+        monitor._row_changed(1, '不应显示')
+        monitor._row_changed(2, '宽带结果')
+        self.assertEqual([(row['id'], row['status']) for row in monitor.state()['targets']], [(2, '宽带结果')])
+
+    def test_fpga_connect_tunes_initial_band_and_configure_retries_without_relabeling(self):
+        rx = RxConfig(receiver_ip='192.0.2.5', tcp_port=5000)
+        monitor = WebMonitor('.', rx, ('192.0.2.6', 1234), ('127.0.0.1', 8080))
+        stream = Mock(error=None)
+        with patch('receiver.kudp_receiver.KudpSpectrumReceiver', return_value=stream), \
+             patch('receiver.controller.send_control_commands') as tune:
+            try:
+                monitor.command('connect', {'source': 'fpga'})
+                endpoint, commands = tune.call_args.args
+                self.assertEqual(endpoint, (rx.receiver_ip, rx.tcp_port))
+                self.assertIn('FREQuency 2000.0 MHz', commands)
+                values = {'center': 4000, 'span': 160}
+                tune.side_effect = OSError('不可达')
+                with self.assertRaisesRegex(ValueError, '调谐下发失败'):
+                    monitor.command('configure', values)
+                self.assertEqual(monitor.band, (2e9, 320e6))
+                offsets = np.array([-50e3, 0., 50e3])
+                monitor._fpga_frame(SimpleNamespace(kind=NB, narrow_dc_filter=True, frequencies_hz=offsets,
+                                                    levels_db=np.array([5., 15., 5.]), message_id=1))
+                view = monitor.state()
+                self.assertTrue(view['basebandOnly'])
+                self.assertEqual((view['low'], view['high']), (-160e6, 160e6))
+                np.testing.assert_array_equal(np.array(view['trace'])[:, 0], offsets)
+                tune.side_effect = None
+                monitor.command('configure', values)
+                self.assertIn('FREQuency 4000.0 MHz', tune.call_args.args[1])
+                self.assertEqual(monitor.band, (4e9, 160e6))
+                self.assertFalse(monitor.state()['basebandOnly'])
+                self.assertIs(monitor.controller._fpga_udp, stream)
+            finally:
+                monitor.controller.disconnect_receiver()
+
     def test_history_pagination_filters_and_full_iq_wav(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "history.sqlite"
@@ -113,6 +160,10 @@ class WebMonitorTests(TestCase):
             plot = history.get(row["id"], "spectrum", {"frame": "99"})
             self.assertEqual((plot["frame"], plot["count"], plot["sampleRate"]), (1, 2, 320_000))
             self.assertAlmostEqual(plot["center"], 1e9)
+            peak = history.get(row["id"], "spectrum", {"view": "peak"})
+            self.assertTrue(peak["peakView"])
+            self.assertEqual(peak["durationMs"], 20.)
+            self.assertAlmostEqual(max(p[1] for p in peak['trace']), max(p[1] for p in plot['trace']))
             name, encoded = history.get(row["id"], "iq.wav", {})
             self.assertIn("fc1000.000000MHz_bw0.200000MHz_fs320000Hz", name)
             with wave.open(BytesIO(encoded)) as reader:

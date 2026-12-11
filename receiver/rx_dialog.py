@@ -99,7 +99,7 @@ def QtGui_validator(regex):
 
 
 class FpgaUdpDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, receiver_endpoint):
         super().__init__(parent)
         self.setWindowTitle("FPGA UDP 频谱")
         form = QtWidgets.QFormLayout(self)
@@ -122,8 +122,8 @@ class FpgaUdpDialog(QtWidgets.QDialog):
             ("订阅频谱", self.streams),
         ):
             form.addRow(label, field)
-        hint = QtWidgets.QLabel("请在「监视任务」填写板卡实际射频中心频率。"
-                                "实时识别与频谱共用本次 UDP 会话；IQ 仍由 XDMA 采集。")
+        hint = QtWidgets.QLabel(f"通过接收机 {receiver_endpoint[0]}:{receiver_endpoint[1]} 调谐，"
+                                "频谱仍由 FPGA UDP 接收；IQ 仍由 XDMA 采集。")
         hint.setWordWrap(True)
         form.addRow(hint)
         buttons = QtWidgets.QDialogButtonBox(

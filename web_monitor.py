@@ -20,7 +20,7 @@ import numpy as np
 from PyQt6 import QtCore
 
 from fpga_closed_loop import TargetFilter
-from iq_file_source import spectrum_power
+from iq_file_source import power_to_dbfs, replay_peak_spectrum, spectrum_power
 from receiver.controller import FFMConfig, FFM_SPANS_MHZ, RECEIVER_DBUV_TO_DBM_OFFSET, ReceiverController, RxMode, ffm_steps_khz
 from receiver.fpga_recognition import DEFAULT_NARROW_PEAK_DB, FPGARecognitionConfig, ReceiverSpectrum, plan_live_batches
 from receiver.kudp_protocol import NB
@@ -133,6 +133,8 @@ class WebMonitor(QtCore.QObject):
 
     def state(self, revision=None, low=None, high=None):
         center, span = self.band
+        baseband_only = self.controller.fpga_baseband_only
+        axis_center = 0 if baseband_only else center
         filters = {"peak": self.narrow_peak}
         for key, limit in (("minimum", self.filter.bandwidth_min_hz), ("maximum", self.filter.bandwidth_max_hz)):
             filters[key] = None if limit is None else limit/1e6
@@ -140,7 +142,8 @@ class WebMonitor(QtCore.QObject):
                         source=self.source, status=self.status, recognition=self.recognition_status,
                         recognizing=self.recorder is not None, frozen=self.busy, paused=self.paused,
                         centerMHz=self.config.center_mhz, spanMHz=span/1e6, revision=self.revision,
-                        low=center-span/2, high=center+span/2, targets=[dict(row) for row in self.rows],
+                        low=axis_center-span/2, high=axis_center+span/2, basebandOnly=baseband_only,
+                        targets=[dict(row) for row in self.rows],
                         models=self._models(), spans=FFM_SPANS_MHZ, stepKHz=self.config.step_khz,
                         steps={span: ffm_steps_khz(span*1000) for span in FFM_SPANS_MHZ},
                         loadedModel=self.loaded_model, filters=filters,
@@ -168,10 +171,13 @@ class WebMonitor(QtCore.QObject):
             self.source, self.paused = source, False
             self._clear_spectrum()
             if source == "fpga":
-                if not ctl.connect_fpga_udp(self.board, self.listen, mask=mask, board_tx_port=self.ack_port):
+                endpoint = (self.rx.receiver_ip, self.rx.tcp_port)
+                if not ctl.connect_fpga_udp(self.board, self.listen, receiver_endpoint=endpoint,
+                                            mask=mask, board_tx_port=self.ack_port):
                     raise ValueError(self.status)
                 self.suppress_dc = bool(data.get("suppress_dc", True))
                 ctl.set_fpga_narrow_dc_filter(self.suppress_dc)
+                ctl.apply_mode(RxMode.FFM, self.config)
             else:
                 ctl.connect_receiver(self.rx.receiver_ip, self.rx.local_ip, self.rx.tcp_port)
         elif operation == "configure":
@@ -183,9 +189,13 @@ class WebMonitor(QtCore.QObject):
             config = FFMConfig(center_mhz=float(data["center"]), span_khz=span,
                                step_khz=float(data.get("step", ffm_steps_khz(span)[0])))
             config.validate()
+            if ctl.fpga_udp_active:
+                if not ctl.apply_mode(RxMode.FFM, config):
+                    self._clear_spectrum()
+                    raise ValueError(self.status)
             self.config = config
             self._clear_spectrum()
-            if ctl.is_connected():
+            if ctl.is_connected() and not ctl.fpga_udp_active:
                 ctl.apply_mode(RxMode.FFM, config)
                 ctl.start()
         elif operation == "pause":
@@ -207,6 +217,8 @@ class WebMonitor(QtCore.QObject):
                       for key in ("minimum", "maximum")]
             selected_filter = TargetFilter(*limits)
             self.filter, self.narrow_peak = selected_filter, peak
+            if not self.manual:
+                self.rows = [row for row in self.rows if selected_filter.allows_bandwidth(row['bandwidth'])]
         elif operation == "recognize":
             self._start_recognition(data)
         elif operation == "stop-recognition":
@@ -270,12 +282,15 @@ class WebMonitor(QtCore.QObject):
     def _targets(self, rows):
         center, _ = self.band
         self.rows = [dict(id=i, center=center+t.center_hz, bandwidth=t.bandwidth_hz,
-                          kind=t.target_type, status=status) for i, t, status in rows]
+                          kind=t.target_type, status=status) for i, t, status in rows
+                     if self.manual or self.filter.allows(t)]
 
     @QtCore.pyqtSlot(int, str)
     def _row_changed(self, identifier, status):
-        if 1 <= identifier <= len(self.rows):
-            self.rows[identifier-1]["status"] = status
+        for row in self.rows:
+            if row["id"] == identifier:
+                row["status"] = status
+                break
 
     @QtCore.pyqtSlot()
     def _round_done(self):
@@ -311,6 +326,8 @@ class WebMonitor(QtCore.QObject):
         if frame.kind == NB and frame.narrow_dc_filter != self.suppress_dc:
             return
         center, span = self.band
+        if self.controller.fpga_baseband_only:
+            center = 0
         a, b = np.searchsorted(frame.frequencies_hz, [-span/2, span/2])
         if b-a >= 2:
             auto = self.recorder is not None and not self.manual and not self.recorder.cancelled.is_set()
@@ -391,13 +408,15 @@ class WebHistory:
         size = max(1, round(rate*.01))
         count = (len(iq)+size-1)//size
         index = min(max(0, int(args.get("frame", 0))), count-1)
-        block = iq[index*size:(index+1)*size]
-        power = spectrum_power(block)
+        peak_view = args.get("view") == "peak"
+        power = (replay_peak_spectrum(iq, size) if peak_view else
+                 spectrum_power(iq[index*size:(index+1)*size]))
         center = record["center_hz"]
         freq = center + np.fft.fftshift(np.fft.fftfreq(len(power), 1/rate))
-        return dict(trace=trace_points(freq, 10*np.log10(np.maximum(power, 1e-20))),
+        return dict(trace=trace_points(freq, power_to_dbfs(power)),
                     low=center-rate/2, high=center+rate/2, frame=index, count=count,
                     sampleRate=rate, binHz=rate/len(power), center=center, bandwidth=record["bandwidth_hz"],
+                    peakView=peak_view, durationMs=len(iq)/rate*1000,
                     unit="dBFS/bin")
 
 

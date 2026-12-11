@@ -248,6 +248,7 @@ class WindowTests(unittest.TestCase):
         stream = Mock()
         stream.defer_detection = False
         controller._fpga_udp = stream
+        controller._fpga_rf_configured = True
         controller._running = True
         controller._mode = RxMode.FFM
         config = FPGARecognitionConfig(Path("model.pt"))
@@ -278,11 +279,90 @@ class WindowTests(unittest.TestCase):
         finally:
             controller._fpga_worker = controller._fpga_udp = None
 
+    def test_fpga_apply_tunes_receiver_over_tcp_without_switching_spectrum_source(self):
+        from receiver.fpga_recognition import FPGARecognitionConfig
+        from pathlib import Path
+
+        page, controller = self.page, self.page.controller
+        stream = Mock(error=None)
+        stream.spectra_frozen = False
+        stream.freeze_spectra.side_effect = lambda frozen: setattr(stream, 'spectra_frozen', frozen)
+        stream.take_frame.return_value = None
+        endpoint = ('192.0.2.3', 5025)
+        board, listen = ('192.0.2.4', 1234), ('127.0.0.1', 8080)
+        with patch('receiver.kudp_receiver.KudpSpectrumReceiver', return_value=stream) as subscribe, \
+             patch('receiver.tcp_control.socket.create_connection') as tcp, \
+             patch.object(controller.udp, 'open_ports') as receiver_data:
+            self.assertTrue(controller.connect_fpga_udp(board, listen, receiver_endpoint=endpoint))
+            stream.freeze_spectra.assert_called_once_with(True)
+            with self.assertRaisesRegex(RuntimeError, '尚未完成接收机调谐'):
+                controller.create_fpga_recognition(FPGARecognitionConfig(Path('model.pt')))
+            page.panel.center.setText(4_000_000_000)
+            self.assertTrue(page._on_apply())
+            tcp.assert_called_once_with(endpoint, timeout=2.0)
+            sock = tcp.return_value.__enter__.return_value
+            sock.sendall.assert_called_once_with(
+                b'FREQuency:MODE FIXed\rFREQuency 4000.0 MHz\rFREQuency:SPAN 320000.0 kHz\r')
+            self.assertEqual(page._configured_band, (4e9, 320e6))
+            self.assertFalse(controller._fpga_rf_configured)
+            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
+                controller._poll_fpga_udp()
+            stream.freeze_spectra.assert_called_with(False)
+            self.assertTrue(controller._fpga_rf_configured)
+
+            tcp.side_effect = OSError('接收机不可达')
+            page.panel.center.setText(2_000_000_000)
+            self.assertFalse(page._on_apply())
+            self.assertEqual(page._configured_band, (4e9, 320e6))
+            self.assertFalse(controller._fpga_rf_configured)
+            stream.freeze_spectra.assert_called_with(True)
+            self.assertIn('下发失败', page.fpga_stream_info.text())
+            offsets = np.arange(-100e3, 150e3, 50e3)
+            stream.take_frame.return_value = KudpSpectrum(WB, 99, offsets, np.array([5, 6, 30, 4, 8.]), ())
+            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
+                controller._poll_fpga_udp()
+            self.assertFalse(stream.spectra_frozen)
+            np.testing.assert_array_equal(page.spectrum.frequencies, offsets)
+            self.assertEqual(page.spectrum.getAxis('bottom').labelText, '频偏')
+            self.assertIn('仅显示频偏', page.fpga_stream_info.text())
+            self.assertFalse(page.fpga_recognition_button.isEnabled())
+            with self.assertRaisesRegex(RuntimeError, '尚未完成接收机调谐'):
+                controller.create_fpga_recognition(FPGARecognitionConfig(Path('model.pt')))
+
+            tcp.side_effect = None
+            self.assertTrue(page._on_apply())
+            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
+                controller._poll_fpga_udp()
+            np.testing.assert_array_equal(page.spectrum.frequencies, 2e9 + offsets)
+            self.assertTrue(page.fpga_recognition_button.isEnabled())
+            subscribe.assert_called_once()
+            stream.close.assert_not_called()
+            receiver_data.assert_not_called()
+
     def test_recognition_marks_draw_when_enabled_before_detections_arrive(self):
         page = self.page
         page.show_recognition.setChecked(True)
         page._on_fpga_targets([(1, Target("narrow", 0, 0, 25_000, 0), "待下发")])
         self.assertTrue(page._fpga_regions[0].isVisible())
+
+    def test_apply_filter_hides_current_and_late_rows_without_remapping_result_ids(self):
+        page = self.page
+        page.show_recognition.setChecked(True)
+        candidates = [(1, Target("narrow", 0, -40_000_000, 20_312, 0), "待下发"),
+                      (2, Target("wide", 0, 0, 36_958_594, 0), "待下发"),
+                      (3, Target("narrow", 0, 96_000_000, 8_594, 0), "待下发")]
+        page._on_fpga_targets(candidates)
+        self.assertEqual(len(page._fpga_regions), 3)
+        page.recognition_bandwidth.minimum.setText("1")
+        page.recognition_bandwidth.apply_button.click()
+        self.assertEqual(len(page._fpga_regions), 1)
+        self.assertEqual(page.fpga_table.rowCount(), 1)
+        self.assertEqual(page.fpga_table.item(0, 0).text(), "S002")
+        page._on_fpga_targets(candidates)  # a result already queued before Apply
+        page._on_fpga_row_changed(1, "不应显示")
+        page._on_fpga_row_changed(2, "宽带结果")
+        self.assertEqual(page.fpga_table.item(0, 4).text(), "宽带结果")
+        self.assertEqual(len(page._fpga_regions), 1)
 
     def test_click_spectrum_reveals_table_and_scrolls_to_the_matching_row(self):
         from PyQt6 import QtTest

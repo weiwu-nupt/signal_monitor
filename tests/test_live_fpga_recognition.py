@@ -110,6 +110,65 @@ class LiveFPGARecognitionTests(unittest.TestCase):
         self.assertEqual(sum(len(lanes) for _, lanes in batches), 1)
         self.assertEqual(len(detect(12., 0.)[0]), 2)
 
+    def test_centered_stepped_band_keeps_measured_width_with_fixed_capture(self):
+        step = 781.25
+        axis = np.arange(524288)*step - 204.8e6
+        distance = abs(axis)
+        baseline = 17 + np.random.default_rng(32).normal(0, .4, len(axis))
+        baseline[abs(axis+94e6) < 18_000] += 24
+        detector = EnergyDetector(smoothing=0, track_fft_noise_floor=True)
+        for wide_skirts in (True, False):
+            with self.subTest(wide_skirts=wide_skirts):
+                if wide_skirts:
+                    levels = baseline + np.interp(distance, [0, 18e6, 18.1e6, 26e6, 29e6, 35e6],
+                                                  [25, 25, 14, 14, 9, 0])
+                else:
+                    levels = baseline + 25 * (distance < 18.5e6)
+                levels[distance < 100_000] -= 10
+                levels[distance < 900] += 25
+                frame = ReceiverSpectrum(4, levels, 4e9+axis[0], step, 10., "fine")
+                targets = classify_live_targets(detect_receiver_spectrum(detector, frame, 4e9), 320e6)
+                self.assertTrue(any(t.bandwidth_hz < 1e6 for t in targets))
+                rows, batches = plan_live_batches(targets, TargetFilter(1e6), automatic=True)
+                (identifier, target, state), = rows
+                self.assertEqual((identifier, target.target_type), (1, "wide"))
+                self.assertAlmostEqual(target.center_hz, 0, delta=300_000)
+                if wide_skirts:
+                    self.assertAlmostEqual(target.bandwidth_hz, 67e6, delta=1e6)
+                    self.assertIn("未覆盖全带宽", state)
+                else:
+                    self.assertAlmostEqual(target.bandwidth_hz, 37e6, delta=100_000)
+                    self.assertNotIn("未覆盖全带宽", state)
+                self.assertIn("采集 62.5 MHz", state)
+                (payload, lanes), = batches
+                (lane_id, lane), = lanes
+                self.assertEqual((lane_id, lane["bandwidth_hz"]), (identifier, 62_500_000))
+                self.assertEqual(struct.unpack_from("<iII", payload, 10),
+                                 (target.center_hz, 62_500_000, 204_800_000))
+
+    def test_fixed_wide_capture_uses_strict_threshold_and_measured_filter(self):
+        widths = (6_249_999, 6_250_000, 6_250_001, 37_000_000, 67_000_000)
+        targets = classify_live_targets([Target("wide", 0, i*20_000_000, width, 0)
+                                         for i, width in enumerate(widths)], 320e6)
+        selected = TargetFilter(6e6, 40e6)
+        rows, batches = plan_live_batches(targets, selected, automatic=True)
+        self.assertEqual(tuple(target.bandwidth_hz for _, target, _ in rows), widths[:-1])
+        self.assertEqual(sorted((i, lane["bandwidth_hz"]) for _, lanes in batches for i, lane in lanes),
+                         [(1, widths[0]), (2, widths[1]), (3, 62_500_000), (4, 62_500_000)])
+        rows, batches = plan_live_batches([targets[3]], TargetFilter())
+        self.assertEqual(rows[0][2], "待下发")
+        self.assertEqual(struct.unpack_from("<iI", batches[0][0], 10), (60_000_000, 37_000_000))
+
+    def test_live_bandwidth_filter_hides_and_does_not_batch_outside_bounds(self):
+        widths = (999_999, 1_000_000, 5_000_000, 5_000_001)
+        targets = classify_live_targets([Target("narrow", 0, i*20_000_000, width, 0)
+                                         for i, width in enumerate(widths)], 320e6)
+        rows, batches = plan_live_batches(targets, TargetFilter(1e6, 5e6))
+        expected = [(1, widths[1]), (2, widths[2])]
+        self.assertEqual([(identifier, target.bandwidth_hz) for identifier, target, _ in rows], expected)
+        self.assertEqual(sorted((identifier, lane["bandwidth_hz"])
+                                for _, lanes in batches for identifier, lane in lanes), expected)
+
     def test_stitched_detection_rejects_repeating_hardware_shape_and_keeps_seam_signals(self):
         step = 781.25
         axis = np.arange(524288)*step-204.8e6
@@ -320,7 +379,7 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 order.append("done")
                 completed_rounds.append(1)
                 if len(completed_rounds) == 1:
-                    worker.submit(next_frame, 2e9, 320e6, TargetFilter())
+                    worker.submit(next_frame, 2e9, 320e6, TargetFilter(50_000))
                 else:
                     worker.cancelled.set()
 
@@ -329,12 +388,13 @@ class LiveFPGARecognitionTests(unittest.TestCase):
             worker.stopped.connect(errors.append)
             worker.targets.connect(rows.extend)
             worker.submit(ReceiverSpectrum(12, np.zeros(33), 1.84e9, 10e6, spectrum_kind="coarse"),
-                          2e9, 320e6, TargetFilter())
+                          2e9, 320e6, TargetFilter(50_000))
             detections = [Target("wide", 0, -100_000_000, 62_500_001, 0),
                           Target("wide", 0, -40_000_000, 62_500_000, 0),
                           Target("narrow", 0, 20_000_000, 5_000_000, 0),
                           Target("narrow", 0, 40_000_000, 5_000_001, 0),
-                          Target("narrow", 0, 79_000_000, 100_000, 0)]
+                          Target("narrow", 0, 79_000_000, 100_000, 0),
+                          Target("narrow", 0, 85_000_000, 37_000, 0)]
             with (
                 patch("receiver.fpga_recognition.DataVolume.open", return_value=_test_volume(directory)),
                 patch("receiver.fpga_recognition.validate_capture_environment"),
@@ -358,7 +418,8 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                 self.assertEqual(capture.wait_for_frames.call_count, 4)
                 self.assertTrue(all(call.args[1] == 1200.0 for call in capture.wait_for_frames.call_args_list))
                 self.assertEqual([target.bandwidth_hz for _, target, _ in rows],
-                                 [62_500_000, 5_000_000, 5_000_001, 100_000] * 2)
+                                 [62_500_001, 62_500_000, 5_000_000, 5_000_001, 100_000] * 2)
+                self.assertTrue(all("未覆盖全带宽" in rows[i][2] for i in (0, 5)))
                 detected_power, detected_center, detected_span, kind, points = (
                     detector.return_value.detect.call_args.args)
                 np.testing.assert_equal(detected_power, np.ones(33))
@@ -367,13 +428,16 @@ class LiveFPGARecognitionTests(unittest.TestCase):
                                  {"narrow_peak_gate": (5_000_000, 10.0), "receiver_profile": True})
                 self.assertEqual(errors, [""])
                 self.assertEqual(order, ["collect", ("infer", 400_000), ("infer", 12_800_000),
-                                         "collect", ("infer", 20_000_000), ("infer", 204_800_000), "done"] * 2)
+                                         "collect", ("infer", 20_000_000), ("infer", 204_800_000),
+                                         ("infer", 204_800_000), "done"] * 2)
                 saved = [call.args[2] for call in store.return_value.save.call_args_list]
                 self.assertEqual(store.return_value.start_session.call_args.args[2]["spectrum_source"], "fpga_udp")
-                self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"] * 4 + ["fine"] * 4)
+                self.assertEqual([m["spectrum_kind"] for m in saved], ["coarse"] * 5 + ["fine"] * 5)
                 self.assertEqual([(m["channel_slot"], m["center_hz"], m["board_commit_count"]) for m in saved],
                                  [(0, 2.079e9, 17), (126, 2.04e9, 17), (0, 2.02e9, 17),
-                                  (126, 1.96e9, 17)] * 2)
+                                  (126, 1.9e9, 17), (127, 1.96e9, 17)] * 2)
+                self.assertEqual([(m["bandwidth_hz"], m["capture_bandwidth_hz"]) for m in saved if m["center_hz"] == 1.9e9],
+                                 [(62_500_001, 62_500_000)] * 2)
 
     def test_recorder_starts_in_one_file_per_frame_mode(self):
         from io import BytesIO

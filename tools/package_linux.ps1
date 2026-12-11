@@ -118,8 +118,12 @@ FPGA UDP clients and XDMA recorders before starting. In receiver mode,
 RF receiver FFM supplies the spectrum and a separate KU115 UDP session is
 used only for task control. Alternatively connect “参数配置 → FPGA UDP 频谱…”
 to detect from the FPGA's own spectrum. Set the FPGA's actual RF center
-frequency and span in “监视任务”; this translates the baseband spectrum to
-absolute RF frequencies. This mode reuses the spectrum subscription for task
+frequency and span in “监视任务”. Both editions send the tuning commands to the
+configured receiver over TCP on subscription and after applying frequency settings.
+The FPGA remains the only spectrum source; no receiver UDP stream is started.
+If the receiver is unreachable, the FPGA trace remains visible as frequency
+offsets around zero. RF identification stays disabled until tuning can be sent.
+This mode reuses the spectrum subscription for task
 commands and acknowledgements, including while the display is frozen.
 Both modes acquire IQ via XDMA and use the configured model and PostgreSQL.
 After the FPGA acknowledges each batch, the application waits up to 1200
@@ -132,8 +136,11 @@ and maps the 20 network outputs to 14 business classes. The entire original
 IQ record remains available for replay, including any short final remainder.
 
 Recognition defaults to automatic detection, repeated once per complete
-spectrum from the active input. FPGA UDP automatic recognition skips
-candidates wider than 62.5 MHz. For a fine spectrum it waits for three distinct
+spectrum from the active input. If a detected band is wider than 6.25 MHz,
+the FPGA IQ task requests 62.5 MHz at the measured center. The measured
+bandwidth remains the basis of filtering and display. A signal wider than
+62.5 MHz is only partially captured. Manual tasks keep their entered bandwidth.
+For a fine spectrum it waits for three distinct
 complete snapshots after each resume. It uses their per-bin median over the full
 409.6 MHz stitched spectrum, compensates the response shared by quiet subbands,
 then estimates the noise and detects signals across seams. The display and
@@ -146,6 +153,9 @@ band and FPGA constraints.
 
 The “数据回放” menu opens a read-only history page. Search by time and
 frequency and load a record to play the spectrum of its saved continuous IQ.
+The initial “整段峰值” view shows max hold over the saved IQ, so brief bursts
+are visible even when the first frame contains only noise. Playback and the
+timeline show individual 10 ms frames without peak hold.
 Search and IQ loading run in the background with a progress indicator.
 “下载选中 IQ” exports the entire selected IQ record as 16-bit PCM WAV:
 channel 0 is I, channel 1 is Q, and the header retains the actual sample rate.
@@ -178,8 +188,9 @@ before the threshold check. The broadband gate compares matched upper-envelope
 statistics for the signal and local noise, so gaps in the median trace do
 not force the strongest inner patch to become a narrow task. Peaks inside a rejected broadband region are not
 reported as separate narrow signals. For receiver and FPGA coarse spectrum
-the configurable gate continues to apply to narrowband targets. “应用” sets
-both bandwidth limits and the threshold for the next recognition spectrum.
+the configurable gate continues to apply to narrowband targets. “应用” hides
+out-of-range automatic results from the table and markers immediately, and sets
+the limits and threshold for the next recognition round. The raw trace is unchanged.
 '@ | Set-Content -LiteralPath (Join-Path $staging 'README.md') -NoNewline -Encoding utf8
 
 & python (Join-Path $PSScriptRoot 'build_linux_archive.py') $staging $temporaryArchive
