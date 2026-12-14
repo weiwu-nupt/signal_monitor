@@ -111,27 +111,45 @@ class WebMonitorTests(TestCase):
         rx = RxConfig(receiver_ip='192.0.2.5', tcp_port=5000)
         monitor = WebMonitor('.', rx, ('192.0.2.6', 1234), ('127.0.0.1', 8080))
         stream = Mock(error=None)
+        stream.freeze_spectra.side_effect = lambda frozen: setattr(stream, 'spectra_frozen', frozen)
+        stream.take_frame.return_value = None
+
+        def poll(now):
+            with patch('receiver.controller.time.monotonic', return_value=now):
+                monitor.controller._poll_fpga_udp()
+
         with patch('receiver.kudp_receiver.KudpSpectrumReceiver', return_value=stream), \
+             patch('receiver.controller.Thread', side_effect=lambda **kw: SimpleNamespace(start=kw['target'])), \
              patch('receiver.controller.send_control_commands') as tune:
             try:
+                tune.return_value = ('2000000000', '320000000')
                 monitor.command('connect', {'source': 'fpga'})
+                poll(1)
+                poll(1.1)
+                poll(1.5)
                 endpoint, commands = tune.call_args.args
                 self.assertEqual(endpoint, (rx.receiver_ip, rx.tcp_port))
                 self.assertIn('FREQuency 2000.0 MHz', commands)
+                self.assertEqual(commands[-1], 'TRAC ON')
+                self.assertEqual(tune.call_args.kwargs['queries'], ('FREQuency?', 'FREQuency:SPAN?'))
                 values = {'center': 4000, 'span': 160}
                 tune.side_effect = OSError('不可达')
-                with self.assertRaisesRegex(ValueError, '调谐下发失败'):
-                    monitor.command('configure', values)
-                self.assertEqual(monitor.band, (2e9, 320e6))
+                monitor.command('configure', values)
+                poll(2)
+                poll(2.1)
+                self.assertEqual(monitor.band, (4e9, 160e6))
                 offsets = np.array([-50e3, 0., 50e3])
                 monitor._fpga_frame(SimpleNamespace(kind=NB, narrow_dc_filter=True, frequencies_hz=offsets,
                                                     levels_db=np.array([5., 15., 5.]), message_id=1))
                 view = monitor.state()
                 self.assertTrue(view['basebandOnly'])
-                self.assertEqual((view['low'], view['high']), (-160e6, 160e6))
+                self.assertEqual((view['low'], view['high']), (-80e6, 80e6))
                 np.testing.assert_array_equal(np.array(view['trace'])[:, 0], offsets)
                 tune.side_effect = None
-                monitor.command('configure', values)
+                tune.return_value = ('4000000000', '160000000')
+                poll(6)
+                poll(6.1)
+                poll(6.5)
                 self.assertIn('FREQuency 4000.0 MHz', tune.call_args.args[1])
                 self.assertEqual(monitor.band, (4e9, 160e6))
                 self.assertFalse(monitor.state()['basebandOnly'])

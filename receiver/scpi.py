@@ -81,6 +81,9 @@ def freq_mode(mode: str) -> str:
 def freq_center(mhz: float) -> str:
     return f"FREQuency {mhz} MHz"
 
+def freq_center_query() -> str:
+    return "FREQuency?"
+
 def freq_start(mhz: float) -> str:
     return f"FREQuency:STARt {mhz} MHz"
 
@@ -92,6 +95,9 @@ def freq_step(khz: float) -> str:
 
 def freq_span(khz: float) -> str:
     return f"FREQuency:SPAN {khz} kHz"
+
+def freq_span_query() -> str:
+    return "FREQuency:SPAN?"
 
 def freq_offset(khz: float) -> str:
     return f"FREQuency:OFFSet {khz} kHz"

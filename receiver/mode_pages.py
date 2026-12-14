@@ -339,6 +339,7 @@ class FFMPage(_BasePage):
         self.controller.spectrumReady.connect(self._on_spectrum)
         self.controller.fpgaSpectrumReady.connect(self._on_fpga_spectrum)
         self.controller.fpgaStreamChanged.connect(self._fpga_stream_changed)
+        self.controller.fpgaRfChanged.connect(self._fpga_rf_changed)
         self.controller.connectedChanged.connect(self._connection_changed)
         self._last_ffm_update_ms = 0
         self._last_fpga_trace = None
@@ -360,7 +361,8 @@ class FFMPage(_BasePage):
 
     def _connection_changed(self, connected):
         if self._live_worker is None:
-            self.fpga_recognition_button.setEnabled(connected)
+            self.fpga_recognition_button.setEnabled(connected and (
+                not self.controller.fpga_udp_active or self.controller.fpga_rf_configured))
             if not self.controller.fpga_udp_active:
                 self._set_recognition_status("")
         self.spectrum.clear_trace()
@@ -386,6 +388,19 @@ class FFMPage(_BasePage):
         if enabled:
             self.controller.set_fpga_narrow_dc_filter(self.fpga_dc_filter.isChecked())
         self._set_recognition_status("")
+        self._last_fpga_trace = None
+
+    def _fpga_rf_changed(self, ready):
+        if self._live_worker is None:
+            self.fpga_recognition_button.setEnabled(ready)
+        self.spectrum.clear_trace()
+        self.waterfall.clear_history()
+        self._clear_fpga_candidates()
+        self._last_ffm_update_ms = 0
+        center, span = self._configured_band
+        self._set_frequency_axes(center if ready else 0, span, self._configured_resolution, baseband=not ready)
+        self.fpga_stream_info.setText("FPGA UDP · 接收机已确认频段，等待新频谱" if ready else
+                                      "FPGA UDP · 等待接收机开机或调谐成功，自动重试")
         self._last_fpga_trace = None
 
     def _toggle_fpga_recognition(self):
@@ -488,7 +503,8 @@ class FFMPage(_BasePage):
         for control in (self.task_mode, self.model_import, self.manual_targets):
             control.setEnabled(True)
         self._recognition_mode_changed(self.task_mode.currentIndex())
-        self.fpga_recognition_button.setEnabled(connected)
+        self.fpga_recognition_button.setEnabled(connected and (
+            not self.controller.fpga_udp_active or self.controller.fpga_rf_configured))
         self.btn_apply.setEnabled(connected)
         self._set_recognition_status(f"闭环停止：{error}" if error else "实时识别已停止")
         self._manual_run = False
@@ -732,7 +748,8 @@ class FFMPage(_BasePage):
     def _apply_display_axes(self, config):
         center = config.center_mhz * 1e6
         span = config.span_khz * 1e3
-        self._set_frequency_axes(center, span, config.step_khz * 1e3)
+        self._configured_resolution = config.step_khz * 1e3
+        self._set_frequency_axes(center, span, self._configured_resolution)
         self._configured_band = (center, span)
         self._spectrum_stitcher.configure(center, span)
 
@@ -750,14 +767,9 @@ class FFMPage(_BasePage):
         fpga = self.controller.fpga_udp_active
         if fpga:
             if not self.controller.apply_mode(self.mode, config):
-                if self.controller.fpga_baseband_only:
-                    self._set_frequency_axes(0, self._configured_band[1], config.step_khz * 1e3, baseband=True)
-                    self._last_ffm_update_ms = 0
-                    self.fpga_stream_info.setText("调谐下发失败 · 等待 FPGA 频偏谱 · 暂不可识别")
-                    self.fpga_recognition_button.setEnabled(False)
                 return False
-            self.fpga_recognition_button.setEnabled(True)
-            self.fpga_stream_info.setText("FPGA UDP · 已下发接收机调谐，等待新频谱")
+            self.fpga_recognition_button.setEnabled(False)
+            self.fpga_stream_info.setText("FPGA UDP · 等待接收机确认频段")
         self._apply_display_axes(config)
         self._spectrum_stitcher.configure(*self._configured_band)
         self._last_ffm_update_ms = 0

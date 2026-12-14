@@ -193,6 +193,7 @@ class WindowTests(unittest.TestCase):
         page._apply_display_axes(page.get_config())
         stream = Mock()
         page.controller._fpga_udp = stream
+        page.controller._fpga_rf_configured = True
         page._fpga_stream_changed(True)
         page._connection_changed(True)
         page._live_worker = SimpleNamespace(cancelled=Event(), submit=lambda *job: jobs.append(job))
@@ -279,7 +280,7 @@ class WindowTests(unittest.TestCase):
         finally:
             controller._fpga_worker = controller._fpga_udp = None
 
-    def test_fpga_apply_tunes_receiver_over_tcp_without_switching_spectrum_source(self):
+    def test_fpga_reconnects_and_verifies_latest_band_without_clicking_connect(self):
         from receiver.fpga_recognition import FPGARecognitionConfig
         from pathlib import Path
 
@@ -290,37 +291,70 @@ class WindowTests(unittest.TestCase):
         stream.take_frame.return_value = None
         endpoint = ('192.0.2.3', 5025)
         board, listen = ('192.0.2.4', 1234), ('127.0.0.1', 8080)
+
+        def poll(now):
+            with patch('receiver.controller.time.monotonic', return_value=now):
+                controller._poll_fpga_udp()
+
         with patch('receiver.kudp_receiver.KudpSpectrumReceiver', return_value=stream) as subscribe, \
              patch('receiver.tcp_control.socket.create_connection') as tcp, \
+             patch('receiver.integrate.FpgaUdpDialog') as dialog, \
+             patch('receiver.controller.Thread', side_effect=lambda **kw: SimpleNamespace(start=kw['target'])), \
              patch.object(controller.udp, 'open_ports') as receiver_data:
-            self.assertTrue(controller.connect_fpga_udp(board, listen, receiver_endpoint=endpoint))
-            stream.freeze_spectra.assert_called_once_with(True)
+            self.window.mgr.cfg = SimpleNamespace(receiver_ip=endpoint[0], tcp_port=endpoint[1])
+            dialog.return_value.exec.return_value = QtWidgets.QDialog.DialogCode.Accepted
+            dialog.return_value.values.return_value = (board, listen, 2, None)
+            sock = tcp.return_value.__enter__.return_value
+            tcp.side_effect = OSError('接收机尚未开机')
+            page.panel.center.setText(4_000_000_000)
+            self.window.mgr._open_fpga_udp()
+            self.assertTrue(controller.fpga_udp_active)
+            self.assertTrue(stream.spectra_frozen)
+            self.assertFalse(controller.tcp.is_connected())
             with self.assertRaisesRegex(RuntimeError, '尚未完成接收机调谐'):
                 controller.create_fpga_recognition(FPGARecognitionConfig(Path('model.pt')))
-            page.panel.center.setText(4_000_000_000)
-            self.assertTrue(page._on_apply())
+            poll(1)
+            poll(1.1)
+            self.assertTrue(controller.fpga_baseband_only)
+            self.assertFalse(page.fpga_recognition_button.isEnabled())
+            self.assertFalse(stream.spectra_frozen)
+            self.assertEqual(page.spectrum.getAxis('bottom').labelText, '频偏')
             tcp.assert_called_once_with(endpoint, timeout=2.0)
-            sock = tcp.return_value.__enter__.return_value
-            sock.sendall.assert_called_once_with(
-                b'FREQuency:MODE FIXed\rFREQuency 4000.0 MHz\rFREQuency:SPAN 320000.0 kHz\r')
-            self.assertEqual(page._configured_band, (4e9, 320e6))
-            self.assertFalse(controller._fpga_rf_configured)
-            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
-                controller._poll_fpga_udp()
-            stream.freeze_spectra.assert_called_with(False)
-            self.assertTrue(controller._fpga_rf_configured)
 
-            tcp.side_effect = OSError('接收机不可达')
-            page.panel.center.setText(2_000_000_000)
-            self.assertFalse(page._on_apply())
+            tcp.side_effect = None
+            sock.recv.side_effect = [b'400000', b'0000\r', b'\n320000000\r\n']
+            poll(5)
+            poll(5.1)
+            self.assertFalse(controller.fpga_rf_configured)
+            poll(5.5)
+            sent = [call.args[0] for call in sock.sendall.call_args_list]
+            self.assertEqual(sent[:4], [b'TRAC OFF\r', b'FREQuency:MODE FIXed\r',
+                                       b'FREQuency 4000.0 MHz\r', b'FREQuency:SPAN 320000.0 kHz\r'])
+            self.assertIn(b'TRACe:MED SPECtrum\r', sent)
+            self.assertEqual(sent[-3:], [b'TRAC ON\r', b'FREQuency?\r', b'FREQuency:SPAN?\r'])
+            self.assertFalse(any(command.startswith(b'TRAC:UDP') for command in sent))
             self.assertEqual(page._configured_band, (4e9, 320e6))
-            self.assertFalse(controller._fpga_rf_configured)
-            stream.freeze_spectra.assert_called_with(True)
-            self.assertIn('下发失败', page.fpga_stream_info.text())
+            self.assertTrue(controller.fpga_rf_configured)
+
+            tcp.side_effect = OSError('接收机重启')
+            poll(9)
+            poll(9.1)
+            self.assertFalse(controller.fpga_rf_configured)
+            self.assertFalse(page.fpga_recognition_button.isEnabled())
+
+            page.panel.center.setText(2_000_000_000)
+            page.panel.span.setCurrentIndex(page.panel.span.findData(160_000.0))
+            tcp.side_effect = None
+            sock.recv.side_effect = [b'4000000000\r', b'320000000\r']
+            self.assertTrue(page._on_apply())
+            poll(10)
+            poll(10.1)
+            self.assertIn('不一致', controller._fpga_tune_error)
+            self.assertEqual(page._configured_band, (2e9, 160e6))
+            self.assertFalse(controller.fpga_rf_configured)
             offsets = np.arange(-100e3, 150e3, 50e3)
             stream.take_frame.return_value = KudpSpectrum(WB, 99, offsets, np.array([5, 6, 30, 4, 8.]), ())
-            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
-                controller._poll_fpga_udp()
+            poll(10.2)
             self.assertFalse(stream.spectra_frozen)
             np.testing.assert_array_equal(page.spectrum.frequencies, offsets)
             self.assertEqual(page.spectrum.getAxis('bottom').labelText, '频偏')
@@ -329,15 +363,20 @@ class WindowTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '尚未完成接收机调谐'):
                 controller.create_fpga_recognition(FPGARecognitionConfig(Path('model.pt')))
 
-            tcp.side_effect = None
-            self.assertTrue(page._on_apply())
-            with patch('receiver.controller.time.monotonic', return_value=controller._fpga_settle_until):
-                controller._poll_fpga_udp()
+            sock.recv.side_effect = [b'2000000000\r', b'160000000\r']
+            poll(14)
+            poll(14.1)
+            poll(14.5)
             np.testing.assert_array_equal(page.spectrum.frequencies, 2e9 + offsets)
+            self.assertEqual(page._configured_band, (2e9, 160e6))
             self.assertTrue(page.fpga_recognition_button.isEnabled())
             subscribe.assert_called_once()
             stream.close.assert_not_called()
             receiver_data.assert_not_called()
+            controller.disconnect_receiver()
+            attempts = tcp.call_count
+            poll(20)
+            self.assertEqual(tcp.call_count, attempts)
 
     def test_recognition_marks_draw_when_enabled_before_detections_arrive(self):
         page = self.page

@@ -84,6 +84,7 @@ class WebMonitor(QtCore.QObject):
         self.request.connect(self._execute, QtCore.Qt.ConnectionType.QueuedConnection)
         self.controller.spectrumReady.connect(self._receiver_frame)
         self.controller.fpgaSpectrumReady.connect(self._fpga_frame)
+        self.controller.fpgaRfChanged.connect(lambda _ready: self._clear_spectrum())
         self.controller.statusMessage.connect(self._status)
         self.controller.errorOccurred.connect(self._status)
         self.controller.connectedChanged.connect(self._connected)

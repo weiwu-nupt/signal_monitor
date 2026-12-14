@@ -118,11 +118,13 @@ FPGA UDP clients and XDMA recorders before starting. In receiver mode,
 RF receiver FFM supplies the spectrum and a separate KU115 UDP session is
 used only for task control. Alternatively connect “参数配置 → FPGA UDP 频谱…”
 to detect from the FPGA's own spectrum. Set the FPGA's actual RF center
-frequency and span in “监视任务”. Both editions send the tuning commands to the
-configured receiver over TCP on subscription and after applying frequency settings.
-The FPGA remains the only spectrum source; no receiver UDP stream is started.
-If the receiver is unreachable, the FPGA trace remains visible as frequency
-offsets around zero. RF identification stays disabled until tuning can be sent.
+frequency and span in “监视任务”. Both editions configure and start fixed-frequency
+measurement over the receiver TCP connection on subscription and after applying
+frequency settings. The FPGA supplies the displayed spectrum. If the receiver is
+off or reports a different band, the trace shows frequency offsets around zero.
+The application retries automatically while subscribed and reapplies the most
+recent settings when the receiver returns. RF identification is enabled after
+the receiver confirms the band. Disconnecting ends these retries.
 This mode reuses the spectrum subscription for task
 commands and acknowledgements, including while the display is frozen.
 Both modes acquire IQ via XDMA and use the configured model and PostgreSQL.

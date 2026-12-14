@@ -12,6 +12,8 @@ from __future__ import annotations
 import socket
 import threading
 import queue
+import re
+import time
 from typing import Optional
 
 from PyQt6 import QtCore
@@ -19,10 +21,41 @@ from PyQt6 import QtCore
 from . import scpi
 
 
-def send_control_commands(endpoint, commands, *, timeout=2.0) -> None:
-    """Send a short SCPI transaction without opening a receiver data stream."""
+def send_control_commands(endpoint, commands, *, queries=(), cancelled=None, timeout=2.0) -> tuple[str, ...]:
+    """Send commands and wait for the requested SCPI replies on the same connection."""
     with socket.create_connection(endpoint, timeout=timeout) as sock:
-        sock.sendall(b''.join(scpi.term(command) for command in commands))
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        def send(command):
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("已取消接收机调谐")
+            sock.sendall(scpi.term(command))
+
+        for command in commands:
+            send(command)
+
+        replies = []
+        pending = b""
+        deadline = time.monotonic() + timeout
+        for expected, query in enumerate(queries, 1):
+            send(query)
+            while len(replies) < expected:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"接收机未返回 {query}")
+                sock.settimeout(remaining)
+                try:
+                    data = sock.recv(4096)
+                except TimeoutError as error:
+                    raise TimeoutError(f"接收机未返回 {query}") from error
+                if not data:
+                    raise ConnectionError(f"接收机在返回 {query} 前关闭连接")
+                lines = re.split(rb"[\r\n]", pending + data)
+                pending = lines.pop()
+                if len(pending) >= 4096:
+                    raise OSError(f"接收机返回的 {query} 响应过长")
+                replies.extend(line.strip().decode("ascii", errors="replace") for line in lines if line.strip())
+        return tuple(replies)
 
 
 class TcpControl(QtCore.QObject):

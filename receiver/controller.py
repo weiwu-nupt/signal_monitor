@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+from threading import Event, Thread
 import time
 from typing import List, Optional
 
@@ -70,6 +72,8 @@ def ffm_steps_khz(span_khz):
 RECEIVER_DBUV_TO_DBM_OFFSET = 107  # 50 Ω receiver; hardware data stays in dBµV.
 FFM_DEFAULT_REFERENCE_DBM = -20
 FFM_DEFAULT_LEVEL_INTERVAL = 10
+FPGA_RECEIVER_CHECK_INTERVAL_S = 3.0
+FPGA_RECEIVER_SETTLE_S = .25
 
 
 @dataclass
@@ -222,6 +226,7 @@ class ReceiverController(QtCore.QObject):
     recognitionTargetsReady = QtCore.pyqtSignal(object)
     fpgaSpectrumReady = QtCore.pyqtSignal(object)
     fpgaStreamChanged = QtCore.pyqtSignal(bool)
+    fpgaRfChanged = QtCore.pyqtSignal(bool)
 
     def __init__(self, parent: Optional[QtCore.QObject] = None):
         super().__init__(parent)
@@ -238,6 +243,10 @@ class ReceiverController(QtCore.QObject):
         self._recognition_source = None
         self._fpga_udp = None
         self._fpga_receiver_endpoint = None
+        self._fpga_receiver_config = None
+        self._fpga_receiver_job = None
+        self._fpga_receiver_cancelled = Event()
+        self._fpga_next_check = 0.0
         self._fpga_settle_until = None
         self._fpga_rf_configured = False
         self._fpga_tune_error = None
@@ -311,7 +320,11 @@ class ReceiverController(QtCore.QObject):
 
     @property
     def fpga_baseband_only(self) -> bool:
-        return self._fpga_tune_error is not None
+        return self._fpga_receiver_config is not None and not self._fpga_rf_configured
+
+    @property
+    def fpga_rf_configured(self) -> bool:
+        return self._fpga_rf_configured
 
     def connect_fpga_udp(self, board, listen, *, receiver_endpoint, mask=3, board_tx_port=None) -> bool:
         from .kudp_receiver import KudpSpectrumReceiver
@@ -348,11 +361,14 @@ class ReceiverController(QtCore.QObject):
             self.errorOccurred.emit(f"FPGA UDP 接收失败：{stream.error}")
             return
         now = time.monotonic()
+        self._poll_fpga_receiver(now)
         if self._fpga_settle_until is not None and now >= self._fpga_settle_until:
             self._fpga_settle_until = None
-            self._fpga_rf_configured = not self.fpga_baseband_only
+            self._fpga_rf_configured = self._fpga_tune_error is None
             stream.freeze_spectra(False)
             self._fpga_wait_since = now
+            if self._fpga_rf_configured:
+                self.fpgaRfChanged.emit(True)
         if stream.spectra_frozen:
             return
         frame = stream.take_frame()
@@ -458,7 +474,15 @@ class ReceiverController(QtCore.QObject):
             if mode != RxMode.FFM:
                 self.errorOccurred.emit("FPGA UDP 仅支持定频监视")
                 return False
-            return self._tune_fpga_receiver(config)
+            self._fpga_receiver_config = config
+            self._fpga_receiver_cancelled.set()
+            self._fpga_rf_configured = False
+            self._fpga_tune_error = None
+            self._fpga_settle_until = None
+            self._fpga_next_check = 0.0
+            self._fpga_udp.freeze_spectra(True)
+            self.statusMessage.emit("正在配置接收机定频测量")
+            return True
 
         # 切模式前停止当前业务
         self._stop_internal()
@@ -487,28 +511,77 @@ class ReceiverController(QtCore.QObject):
         self.statusMessage.emit("已应用接收机配置" if mode == RxMode.FFM else f"已切换到 {mode.value} 模式")
         return True
 
-    def _tune_fpga_receiver(self, config: FFMConfig) -> bool:
-        self._fpga_rf_configured = False
-        self._fpga_settle_until = None
-        self._fpga_tune_error = None
-        self._fpga_udp.freeze_spectra(True)
-        endpoint = self._fpga_receiver_endpoint
+    @classmethod
+    def _check_fpga_receiver(cls, endpoint, config: FFMConfig, *, tune: bool, cancelled):
+        # A cold receiver needs the same setup and measurement start as FFM.
+        commands = [scpi.trace_off(), *cls._ffm_commands(config), scpi.trace_on()] if tune else ()
+        readback = send_control_commands(endpoint, commands, cancelled=cancelled,
+                                         queries=(scpi.freq_center_query(), scpi.freq_span_query()))
         try:
-            send_control_commands(endpoint, self._ffm_frequency_commands(config))
-        except OSError as error:
-            self._fpga_tune_error = (f"接收机调谐下发失败（{endpoint[0]}:{endpoint[1]}），"
-                                     f"FPGA UDP 仅显示频偏：{error}")
-        # Discard queued pre-tune spectra and leave the FPGA UDP/ACK session alone.
-        self._fpga_settle_until = time.monotonic() + .25
-        if self._fpga_tune_error:
-            self.errorOccurred.emit(self._fpga_tune_error)
-            return False
-        self.statusMessage.emit(f"已向接收机发送 {config.center_mhz:g} MHz 调谐指令，等待 FPGA 新频谱")
-        return True
+            center_hz, span_hz = map(float, readback)
+        except ValueError as error:
+            raise OSError(f"接收机频段读回格式无效：{readback!r}") from error
+        requested_center_hz = round(config.center_mhz * 1e6)
+        requested_span_hz = round(config.span_khz * 1e3)
+        if (not math.isclose(center_hz, requested_center_hz, rel_tol=0, abs_tol=1)
+                or not math.isclose(span_hz, requested_span_hz, rel_tol=0, abs_tol=1)):
+            raise OSError(f"接收机读回中心 {center_hz / 1e6:.6f} MHz、跨度 {span_hz / 1e6:.6f} MHz，"
+                          f"与设置的 {requested_center_hz / 1e6:.6f} MHz、"
+                          f"{requested_span_hz / 1e6:.6f} MHz 不一致")
 
-    @staticmethod
-    def _ffm_frequency_commands(c: FFMConfig):
-        return [scpi.freq_mode(scpi.MODE_FIXED), scpi.freq_center(c.center_mhz), scpi.freq_span(c.span_khz)]
+    def _poll_fpga_receiver(self, now):
+        stream, config = self._fpga_udp, self._fpga_receiver_config
+        endpoint = self._fpga_receiver_endpoint
+        if self._fpga_receiver_job is not None:
+            future, job_stream, job_config, tune = self._fpga_receiver_job
+            if not future.done():
+                return
+            self._fpga_receiver_job = None
+            if (job_stream is stream and job_config is config and not self._fpga_stop_requested
+                    and not self._fpga_receiver_cancelled.is_set()):
+                self._fpga_next_check = now + FPGA_RECEIVER_CHECK_INTERVAL_S
+                try:
+                    future.result()
+                except Exception as error:
+                    message = (f"接收机调谐未确认（{endpoint[0]}:{endpoint[1]}），"
+                               f"自动重试中：{error}")
+                    if message != self._fpga_tune_error:
+                        first_failure = self._fpga_tune_error is None
+                        self._fpga_tune_error = message
+                        self._fpga_rf_configured = False
+                        if first_failure:
+                            self._fpga_settle_until = now
+                            self.fpgaRfChanged.emit(False)
+                        if self._fpga_worker is not None:
+                            self._fpga_worker.cancelled.set()
+                        self.errorOccurred.emit(message)
+                else:
+                    if tune:
+                        self._fpga_tune_error = None
+                        # Discard pre-tune spectra and keep the FPGA UDP/ACK session.
+                        stream.freeze_spectra(True)
+                        self._fpga_settle_until = now + FPGA_RECEIVER_SETTLE_S
+                        self.statusMessage.emit(f"接收机已确认中心 {config.center_mhz:g} MHz、"
+                                                f"跨度 {config.span_khz / 1000:g} MHz，等待 FPGA 新频谱")
+        if config is None or now < self._fpga_next_check or self._fpga_settle_until is not None:
+            return
+        tune = not self._fpga_rf_configured
+        if self._fpga_stop_requested or (tune and self._fpga_worker is not None):
+            return
+
+        future = Future()
+        cancelled = self._fpga_receiver_cancelled = Event()
+        self._fpga_receiver_job = (future, stream, config, tune)
+
+        def check():
+            try:
+                self._check_fpga_receiver(endpoint, config, tune=tune, cancelled=cancelled)
+            except Exception as error:
+                future.set_exception(error)
+            else:
+                future.set_result(None)
+
+        Thread(target=check, name="fpga-receiver-control", daemon=True).start()
 
     def _udp(self, port: int, channel: str) -> str:
         return scpi.trace_udp(self._local_ip, port, channel)
@@ -516,7 +589,15 @@ class ReceiverController(QtCore.QObject):
     # ---- FFM ----
     def _apply_ffm(self, c: FFMConfig) -> None:
         c.validate()
-        cmds = self._ffm_frequency_commands(c) + [
+        udp_commands = (self._udp(8000, "MEAS"), self._udp(8004, "IF"))
+        self.tcp.send_many(self._ffm_commands(c, udp_commands=udp_commands))
+
+    @staticmethod
+    def _ffm_commands(c: FFMConfig, *, udp_commands=()):
+        cmds = [
+            scpi.freq_mode(scpi.MODE_FIXED),
+            scpi.freq_center(c.center_mhz),
+            scpi.freq_span(c.span_khz),
             scpi.bandwidth(c.bandwidth_khz),
             scpi.demodulation(c.demod),
             scpi.detector(c.detector),
@@ -526,15 +607,14 @@ class ReceiverController(QtCore.QObject):
             scpi.meas_time(c.measure_time_us / 1000.0),
             scpi.bandwidth_xdb(c.xdb_band_db),
             scpi.bandwidth_beta(c.beta_band_pct),
-            self._udp(8000, "MEAS"),
-            self._udp(8004, "IF"),
             # IQ 不属于 TRAC:MED；注册 IF 通道后由 8004 输出。
+            *udp_commands,
             scpi.trace_media(["SPECtrum"]),
         ]
         if not c.att_auto:
             cmds += [scpi.att_if(c.if_att_db), scpi.att_rf(c.rf_att_db)]
         cmds.append(scpi.att_rf_mode(c.rf_mode))
-        self.tcp.send_many(cmds)
+        return cmds
 
     # ---- PSCAN / FPSCAN ----
     def _apply_pscan(self, mode: RxMode, c: PScanConfig) -> None:
@@ -638,8 +718,10 @@ class ReceiverController(QtCore.QObject):
             return
         if self.fpga_udp_active:
             self._fpga_timer.stop()
+            self._fpga_receiver_cancelled.set()
             stream, self._fpga_udp = self._fpga_udp, None
             self._fpga_receiver_endpoint = None
+            self._fpga_receiver_config = None
             self._fpga_settle_until = None
             self._fpga_rf_configured = False
             self._fpga_tune_error = None
